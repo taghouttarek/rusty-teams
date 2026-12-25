@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Keeps the installed rusty-teams .deb on the newest release of this fork.
+#
+#   update-rusty-teams            install a newer release, if there is one
+#   update-rusty-teams --check    only say whether there is one
+#
+# The .deb is checked against the release's SHA256SUMS before it is installed. Installing needs
+# root: the timer has no terminal, so sudo must work without a password there. Without that the
+# update is only announced. RUSTY_TEAMS_REPO names another repository.
+set -euo pipefail
+
+REPO="${RUSTY_TEAMS_REPO:-taghouttarek/rusty-teams}"
+PKG=rusty-teams
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/update-rusty-teams.log"
+
+case "${1:-}" in
+  '' | --check) ;;
+  *) echo "usage: update-rusty-teams [--check]" >&2; exit 2 ;;
+esac
+
+mkdir -p "$(dirname "$LOG")"
+# Gives up on a stalled connection: the timer does not start a run while one hangs.
+fetch() { curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 "$@"; }
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
+notify() {
+  if command -v notify-send >/dev/null; then
+    notify-send -a "Rusty Teams updater" "$1" "${2:-}" || true
+  fi
+}
+
+# "0.11.0-1" is release 0.11.0. A removed package can keep a record with its version ("rc").
+installed="$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$PKG" 2>/dev/null |
+  sed -n 's/^installed //p' | sed 's/-[0-9]*$//' || true)"
+[[ -n "$installed" ]] || { log "$PKG is not installed as a package."; exit 1; }
+
+case "$(dpkg --print-architecture)" in
+  amd64) arch=x86_64 ;;
+  arm64) arch=aarch64 ;;
+  *) log "No package for this architecture."; exit 1 ;;
+esac
+
+# The page of the newest release redirects to its tag. Unlike the API it has no hourly limit.
+# With no release yet it leads to the list of releases.
+page="$(fetch -o /dev/null -w '%{url_effective}' \
+  "https://github.com/$REPO/releases/latest")" || { log "Could not reach GitHub."; exit 1; }
+case "$page" in
+  */releases/tag/v[0-9]*) tag="${page##*/}" ;;
+  *) log "$REPO has no release yet."; exit 0 ;;
+esac
+latest="${tag#v}"
+[[ "$latest" =~ ^[0-9A-Za-z.+~-]+$ ]] || { log "Unexpected release name."; exit 1; }
+
+if ! dpkg --compare-versions "$latest" gt "$installed"; then
+  log "Up to date ($installed)."
+  exit 0
+fi
+log "Update available: $installed -> $latest"
+[[ "${1:-}" != --check ]] || exit 0
+
+deb="rusty-teams-$latest-linux-$arch.deb"
+base="https://github.com/$REPO/releases/download/$tag"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for file in "$deb" SHA256SUMS; do
+  fetch -o "$tmp/$file" "$base/$file" || { log "Could not download $file."; exit 1; }
+done
+
+expected="$(awk -v name="$deb" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")"
+actual="$(sha256sum "$tmp/$deb" | cut -d' ' -f1)"
+if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+  log "Checksum of $deb does not match; not installed."
+  notify "Rusty Teams was not updated" "The download of $latest did not match its checksum."
+  exit 1
+fi
+
+if [[ "$(id -u)" = 0 ]]; then
+  root=()
+elif sudo -n true 2>/dev/null; then
+  root=(sudo -n)
+elif [[ -t 0 ]]; then
+  root=(sudo)
+else
+  log "Installing $latest needs a password: run update-rusty-teams in a terminal."
+  notify "Rusty Teams $latest is available" "Run update-rusty-teams in a terminal to install it."
+  exit 0
+fi
+
+# apt reads the file as its own user.
+chmod 755 "$tmp"
+if "${root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y "$tmp/$deb" >>"$LOG" 2>&1; then
+  log "Installed $PKG $latest."
+  notify "Rusty Teams was updated to $latest" "Restart it to use the new version."
+else
+  log "Installing $latest failed; see $LOG."
+  notify "Rusty Teams was not updated" "See $LOG"
+  exit 1
+fi
