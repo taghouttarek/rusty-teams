@@ -1122,6 +1122,10 @@ impl MailState {
                         "mail: a draft was not saved before sending: {}",
                         error_kind(&error)
                     );
+                    // The copy kept is an older one: nothing goes, and the editor comes back.
+                    this.update(cx, |this, cx| this.reopen_unsaved(open, cx))
+                        .ok();
+                    return;
                 }
                 if seconds > 0 {
                     cx.background_executor()
@@ -1138,6 +1142,19 @@ impl MailState {
             _timer: timer,
         });
         self.tick_sending(cx);
+        cx.notify();
+    }
+
+    /// Gives a mail back to the editor as it was, when it could not be kept for the send.
+    pub(crate) fn reopen_unsaved(&mut self, mut open: ComposeSession, cx: &mut Context<Self>) {
+        self.compose
+            .sending
+            .retain(|sending| sending.local_id != open.draft.local_id);
+        self.close_compose(cx);
+        open.draft.state = DraftState::Failed;
+        self.remember_draft(&open.draft);
+        self.compose.open = Some(open);
+        self.raise_notice(tr("mail.send_failed"), None, cx);
         cx.notify();
     }
 

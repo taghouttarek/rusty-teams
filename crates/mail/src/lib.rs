@@ -31,4 +31,4 @@ pub use outbox::{
     save_to_outlook, save_waiting_drafts, send_draft,
 };
 pub use search::{HitSource, SearchHit, SearchQuery, highlight, merge_hits};
-pub use web_send::{NotPressed, PressedPage, WebDraft, WebFuture, WebSender};
+pub use web_send::{DraftPage, NotPressed, WebDraft, WebFuture, WebSender};

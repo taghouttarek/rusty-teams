@@ -1719,7 +1719,14 @@ impl session::Transport for LinuxTransport {
                     app_tab_open: true,
                 });
             }
-            let diagnosis = self.inner.diagnose(apps).await?;
+            // fork: mail (over a debugging port the list also has the tab a mail is sent from)
+            let mut diagnosis = self.inner.diagnose(apps).await?;
+            if diagnosis.login_pending
+                && let Ok(tabs) = self.browser.tabs().await
+            {
+                diagnosis.login_pending = tabs.iter().any(|tab| tab.login);
+            }
+            // fork: mail end
             if diagnosis.login_pending || diagnosis.app_tab_open {
                 return Ok(diagnosis);
             }

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use browser::{Browser, OutlookDraft};
-use mail::{NotPressed, PressedPage, WebDraft, WebFuture, WebSender};
+use browser::{Browser, OutlookDraft, SendPage};
+use mail::{DraftPage, NotPressed, WebDraft, WebFuture, WebSender};
 
 struct OutlookPage(Browser);
 
-struct Pressed(browser::PressedSend);
+struct Page(SendPage);
 
 pub(crate) fn sender(browser: Browser) -> Option<Arc<dyn WebSender>> {
     browser
@@ -15,32 +15,36 @@ pub(crate) fn sender(browser: Browser) -> Option<Arc<dyn WebSender>> {
         .then(|| Arc::new(OutlookPage(browser)) as Arc<dyn WebSender>)
 }
 
+fn not_pressed(error: browser::NotPressed) -> NotPressed {
+    log::warn!("mail: Outlook's page did not send: {error}");
+    match error {
+        browser::NotPressed::SignIn => NotPressed::SignIn,
+        _ => NotPressed::Page,
+    }
+}
+
 impl WebSender for OutlookPage {
-    fn press_send(
-        &self,
-        draft: WebDraft,
-    ) -> WebFuture<'_, Result<Box<dyn PressedPage>, NotPressed>> {
+    fn open(&self, draft: WebDraft) -> WebFuture<'_, Result<Box<dyn DraftPage>, NotPressed>> {
         Box::pin(async move {
             let draft = OutlookDraft {
                 id: draft.server_id,
                 subject: draft.subject,
-                has_text: draft.has_text,
+                text: draft.text,
+                quote: draft.quote,
+                picture: draft.picture,
             };
-            match self.0.press_outlook_send(draft).await {
-                Ok(page) => Ok(Box::new(Pressed(page)) as Box<dyn PressedPage>),
-                Err(error) => {
-                    log::warn!("mail: Outlook's page did not send: {error}");
-                    Err(match error {
-                        browser::NotPressed::SignIn => NotPressed::SignIn,
-                        _ => NotPressed::Page,
-                    })
-                }
-            }
+            let page = self.0.open_outlook_draft(draft).await;
+            page.map(|page| Box::new(Page(page)) as Box<dyn DraftPage>)
+                .map_err(not_pressed)
         })
     }
 }
 
-impl PressedPage for Pressed {
+impl DraftPage for Page {
+    fn press(&self) -> WebFuture<'_, Result<(), NotPressed>> {
+        Box::pin(async { self.0.press().await.map_err(not_pressed) })
+    }
+
     fn asking(&self) -> WebFuture<'_, bool> {
         Box::pin(self.0.asking())
     }

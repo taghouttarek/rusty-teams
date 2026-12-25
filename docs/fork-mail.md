@@ -368,14 +368,18 @@ Chromium the app manages (Linux and macOS):
 - The app saves the draft to Outlook as always, opens it by its id in a hidden tab
   (`outlook.cloud.microsoft/mail/deeplink/compose/<id>`) and presses Send there, once
   (`crates/browser/src/outlook_send.rs`). It presses only when the page shows that draft id, that
-  subject, its text and one enabled Send button, twice in a row. It goes by structure, not by
+  subject, the text just saved (and a quote, if there is one) and one enabled Send button, twice
+  in a row. Outlook's stored copies in that profile are cleared first, so the page loads the
+  version just saved. Recipients and files are not compared on the page. It goes by structure, not by
   words: Outlook's page is in the user's language.
+- Graph is asked first whether it is still a draft: one sent before is not opened again. The
+  draft is marked "outcome unknown" right before the press, not while the page loads.
 - Sent means that Graph says the message is no draft any more (`mail_is_draft`), not that the
   page looked done. The tab stays open until then, 45 s at most: Outlook may hold a mail for its
   own undo send. No clear answer is an unknown outcome, never sent again.
 - When Outlook's page asks something (no subject, a forgotten file), wants a sign-in or looks
   different, nothing was sent: the draft stays, here and in Outlook's Drafts.
-- `Browser::tabs` leaves the tab out, so its sign-in redirects are not taken for the app's, and
+- `Browser::tabs` and the pipe transport leave the tab out, so its sign-in redirects are not taken for the app's, and
   the browser does not go to sleep during a send.
 - This depends on Outlook's page: a change by Microsoft can stop it. It fails closed, as above.
 - Live test on a made-up page: `crates/browser/tests/live_outlook_page.rs` (`--ignored`).

@@ -178,23 +178,33 @@ pub async fn send_draft<A: MailApi>(
         store.set_draft_state(local_id, DraftState::Failed)?;
         return Ok(SendOutcome::NotSent(ApiError::Unexpected));
     };
-    // From here the outcome is unknown until the answer comes: a quit or a crash now leaves
-    // the draft marked so, never as one to send again.
-    store.set_draft_state(local_id, DraftState::Unknown)?;
     let outcome = match web {
-        Some(web) => send_from_page(api, web, server_id, &saved).await,
-        None => match api.send_draft(&server_id).await {
-            Ok(()) => SendOutcome::Sent,
-            // The request may have reached Outlook before the answer was lost; a server error
-            // (a gateway timeout, say) may come after Exchange took it.
-            Err(ApiError::Offline { .. } | ApiError::Refused { status: 500..=599 }) => {
-                SendOutcome::Unknown
+        Some(web) => {
+            let shown = WebDraft::new(server_id, &saved, signature);
+            send_from_page(api, store, local_id, web, shown).await?
+        }
+        None => {
+            // From here the outcome is unknown until the answer comes: a quit or a crash now
+            // leaves the draft marked so, never as one to send again.
+            store.set_draft_state(local_id, DraftState::Unknown)?;
+            match api.send_draft(&server_id).await {
+                Ok(()) => SendOutcome::Sent,
+                // The request may have reached Outlook before the answer was lost; a server
+                // error (a gateway timeout, say) may come after Exchange took it.
+                Err(ApiError::Offline { .. } | ApiError::Refused { status: 500..=599 }) => {
+                    SendOutcome::Unknown
+                }
+                Err(error) => SendOutcome::NotSent(error),
             }
-            Err(error) => SendOutcome::NotSent(error),
-        },
+        }
     };
     match &outcome {
-        SendOutcome::Sent => store.remove_local_draft(local_id)?,
+        SendOutcome::Sent => {
+            // It went out either way; the sync clears a copy that stays.
+            if let Err(error) = store.remove_local_draft(local_id) {
+                log::warn!("mail: a sent draft stays on this device: {error}");
+            }
+        }
         SendOutcome::Unknown => {}
         SendOutcome::NotSent(_) => store.set_draft_state(local_id, DraftState::Failed)?,
     }
@@ -203,24 +213,42 @@ pub async fn send_draft<A: MailApi>(
 
 async fn send_from_page<A: MailApi>(
     api: &A,
+    store: &MailStore,
+    local_id: &str,
     web: &dyn WebSender,
-    server_id: String,
-    draft: &LocalDraft,
-) -> SendOutcome {
-    let shown = WebDraft {
-        server_id: server_id.clone(),
-        subject: draft.subject.clone(),
-        has_text: !draft.body_text.trim().is_empty(),
+    shown: WebDraft,
+) -> Result<SendOutcome> {
+    let not_pressed = |reason| {
+        SendOutcome::NotSent(match reason {
+            NotPressed::SignIn => ApiError::SignIn,
+            NotPressed::Page => ApiError::Unexpected,
+        })
     };
-    match web.press_send(shown).await {
-        Ok(page) => match confirm(api, &server_id, page).await {
-            Pressed::Left => SendOutcome::Sent,
-            Pressed::Held => SendOutcome::NotSent(ApiError::Unexpected),
-            Pressed::Unknown => SendOutcome::Unknown,
-        },
-        Err(NotPressed::SignIn) => SendOutcome::NotSent(ApiError::SignIn),
-        Err(NotPressed::Page) => SendOutcome::NotSent(ApiError::Unexpected),
+    let server_id = shown.server_id.clone();
+    // Sent already: from Outlook, or by a send whose outcome was unknown.
+    match api.is_draft(&server_id).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(SendOutcome::Sent),
+        Err(error) => return Ok(SendOutcome::NotSent(error)),
     }
+    let page = match web.open(shown).await {
+        Ok(page) => page,
+        Err(reason) => return Ok(not_pressed(reason)),
+    };
+    // Only now may it go out: a quit while the page loads sends nothing.
+    if let Err(error) = store.set_draft_state(local_id, DraftState::Unknown) {
+        page.close().await;
+        return Err(error);
+    }
+    if let Err(reason) = page.press().await {
+        page.close().await;
+        return Ok(not_pressed(reason));
+    }
+    Ok(match confirm(api, &server_id, page).await {
+        Pressed::Left => SendOutcome::Sent,
+        Pressed::Held => SendOutcome::NotSent(ApiError::Unexpected),
+        Pressed::Unknown => SendOutcome::Unknown,
+    })
 }
 
 /// Throws a draft away: it leaves this device, and Outlook's copy goes to Deleted Items, as
@@ -305,7 +333,7 @@ mod outbox_tests {
     use crate::api::ApiResult;
     use crate::compose::ComposeKind;
     use crate::drafts::DraftFile;
-    use crate::web_send::{PressedPage, WebFuture};
+    use crate::web_send::{DraftPage, WebFuture};
 
     /// Outlook as far as drafts go, recording every call.
     #[derive(Default)]
@@ -543,39 +571,62 @@ mod outbox_tests {
     struct Page {
         refused: Option<NotPressed>,
         asking: bool,
-        pressed: Mutex<Vec<WebDraft>>,
-        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        opened: Mutex<Vec<WebDraft>>,
+        shown: std::sync::Arc<Shown>,
     }
 
+    #[derive(Default)]
     struct Shown {
+        presses: std::sync::atomic::AtomicUsize,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    struct Open {
         asking: bool,
-        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        shown: std::sync::Arc<Shown>,
+    }
+
+    impl Page {
+        fn presses(&self) -> usize {
+            self.shown.presses.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn closed(&self) -> bool {
+            self.shown.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl WebSender for Page {
-        fn press_send(
+        fn open(
             &self,
             draft: WebDraft,
-        ) -> WebFuture<'_, std::result::Result<Box<dyn PressedPage>, NotPressed>> {
+        ) -> WebFuture<'_, std::result::Result<Box<dyn DraftPage>, NotPressed>> {
             Box::pin(async move {
-                if let Some(refused) = self.refused {
-                    return Err(refused);
+                self.opened.lock().unwrap().push(draft);
+                match self.refused {
+                    Some(refused) => Err(refused),
+                    None => Ok(Box::new(Open {
+                        asking: self.asking,
+                        shown: self.shown.clone(),
+                    }) as Box<dyn DraftPage>),
                 }
-                self.pressed.lock().unwrap().push(draft);
-                Ok(Box::new(Shown {
-                    asking: self.asking,
-                    closed: self.closed.clone(),
-                }) as Box<dyn PressedPage>)
             })
         }
     }
 
-    impl PressedPage for Shown {
+    impl DraftPage for Open {
+        fn press(&self) -> WebFuture<'_, std::result::Result<(), NotPressed>> {
+            self.shown
+                .presses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
         fn asking(&self) -> WebFuture<'_, bool> {
             Box::pin(async { self.asking })
         }
         fn close(self: Box<Self>) -> WebFuture<'static, ()> {
-            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.shown
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {})
         }
     }
@@ -613,31 +664,50 @@ mod outbox_tests {
         // Still a draft at first: Outlook's own undo send holds it back.
         let (store, outlook, outcome) = send_on(
             &page,
-            vec![Ok(true), Err(ApiError::SignIn), Ok(true), Ok(false)],
+            vec![Ok(true), Ok(true), Err(ApiError::SignIn), Ok(false)],
         );
         assert_eq!(outcome, SendOutcome::Sent);
         assert_eq!(state(&store), None);
         assert_eq!(
-            *page.pressed.lock().unwrap(),
+            *page.opened.lock().unwrap(),
             [WebDraft {
                 server_id: "server-1".into(),
                 subject: "RE: Plan".into(),
-                has_text: true,
-            }],
-            "pressed once"
+                text: "Yes".into(),
+                quote: true,
+                picture: false,
+            }]
         );
+        assert_eq!(page.presses(), 1);
         assert_eq!(
             outlook.calls().last().unwrap(),
             "attach server-1 plan.txt 4",
             "Outlook has the files first"
         );
-        assert!(page.closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(page.closed());
     }
 
     #[test]
     fn a_draft_gone_after_the_press_was_sent() {
-        let gone = vec![Err(ApiError::Refused { status: 404 })];
+        let gone = vec![Ok(true), Err(ApiError::Refused { status: 404 })];
         assert_eq!(send_on(&Page::default(), gone).2, SendOutcome::Sent);
+    }
+
+    #[test]
+    fn a_draft_sent_before_is_not_opened_again() {
+        let page = Page::default();
+        assert_eq!(send_on(&page, vec![Ok(false)]).2, SendOutcome::Sent);
+        assert!(page.opened.lock().unwrap().is_empty());
+        // Without an answer, or with the draft deleted, nothing is opened either.
+        for error in [
+            ApiError::Offline { maybe_sent: false },
+            ApiError::Refused { status: 404 },
+        ] {
+            let (store, _, outcome) = send_on(&page, vec![Err(error.clone())]);
+            assert_eq!(outcome, SendOutcome::NotSent(error));
+            assert_eq!(state(&store), Some(DraftState::Failed));
+            assert!(page.opened.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -658,32 +728,34 @@ mod outbox_tests {
 
     #[test]
     fn a_question_on_outlooks_page_means_not_sent() {
-        let page = Page {
+        let asking = || Page {
             asking: true,
             ..Page::default()
         };
+        let page = asking();
         let (store, _, outcome) = send_on(&page, vec![Ok(true)]);
         assert_eq!(outcome, SendOutcome::NotSent(ApiError::Unexpected));
         assert_eq!(state(&store), Some(DraftState::Failed));
-        assert!(page.closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(page.closed());
+        // The mail was on its way all the same: it leaves after the page closed.
+        let mut late = vec![Ok(true); 5];
+        late.push(Ok(false));
+        assert_eq!(send_on(&asking(), late).2, SendOutcome::Sent);
+        // One look without an answer after the page closed: nothing certain.
+        let mut unclear = vec![Ok(true); 4];
+        unclear.extend([Err(ApiError::SignIn), Ok(true)]);
+        assert_eq!(send_on(&asking(), unclear).2, SendOutcome::Unknown);
     }
 
     #[test]
     fn a_pressed_send_without_a_clear_answer_is_unknown() {
         for answer in [Ok(true), Err(ApiError::Offline { maybe_sent: false })] {
             let page = Page::default();
-            let (store, _, outcome) = send_on(&page, vec![answer]);
+            let (store, _, outcome) = send_on(&page, vec![Ok(true), answer]);
             assert_eq!(outcome, SendOutcome::Unknown);
             assert_eq!(state(&store), Some(DraftState::Unknown));
-            assert_eq!(page.pressed.lock().unwrap().len(), 1, "never pressed twice");
+            assert_eq!(page.presses(), 1, "never pressed twice");
         }
-        // A question, but Outlook cannot be asked whether the draft is still there.
-        let page = Page {
-            asking: true,
-            ..Page::default()
-        };
-        let offline = vec![Err(ApiError::Offline { maybe_sent: false })];
-        assert_eq!(send_on(&page, offline).2, SendOutcome::Unknown);
     }
 
     #[test]

@@ -455,10 +455,10 @@ fn files_change_in_the_order_the_user_did_it(cx: &mut TestAppContext) {
 struct Page;
 
 impl mail::WebSender for Page {
-    fn press_send(
+    fn open(
         &self,
         _: mail::WebDraft,
-    ) -> mail::WebFuture<'_, Result<Box<dyn mail::PressedPage>, mail::NotPressed>> {
+    ) -> mail::WebFuture<'_, Result<Box<dyn mail::DraftPage>, mail::NotPressed>> {
         Box::pin(async { Err(mail::NotPressed::Page) })
     }
 }
@@ -478,4 +478,35 @@ fn outlooks_page_sends_only_where_graph_may_not(cx: &mut TestAppContext) {
             assert_eq!(mail.web_sender.is_some(), by_page);
         });
     }
+}
+
+#[gpui_kit::test]
+fn a_mail_that_could_not_be_kept_comes_back_as_written(cx: &mut TestAppContext) {
+    let (_, mail) = opened(cx);
+    let before = sent_count(&mail, cx);
+    let source = newest(&mail, cx);
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source), cx)
+    });
+    write(&mail, "The last words", cx);
+    mail.update(cx, |mail, cx| {
+        let draft = mail.compose().unwrap().draft.clone();
+        mail.send_compose(true, cx);
+        let open = super::compose::ComposeSession {
+            draft,
+            popped: false,
+            warnings: Vec::new(),
+            outlook: OutlookCopy::None,
+            generation: 0,
+            refused_file: None,
+            untouched: false,
+        };
+        mail.reopen_unsaved(open, cx);
+        assert_eq!(mail.sending_in(), None, "nothing waits to send");
+        assert_eq!(mail.compose().unwrap().draft.body_text, "The last words");
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(sent_count(&mail, cx), before, "nothing went out");
 }

@@ -20,7 +20,7 @@ setTimeout(() => {
     <button id="splitButton-y__primaryActionButton" style="display:none">hidden</button>
     <input id="MSG_1_SUBJECT"><div role=textbox contenteditable=true style="min-height:9px"></div></div>`;
   document.querySelector('input').value = subject;
-  setTimeout(() => document.querySelector('[role=textbox]').innerText = 'Hello', 1200);
+  setTimeout(() => document.querySelector('[role=textbox]').innerHTML = 'Hel<b>lo</b>!<hr>Quoted', 1200);
   document.querySelector('button').onclick = () => {
     document.title = String(Number(document.title) + 1);
     fetch('/pressed');
@@ -86,7 +86,9 @@ fn draft(subject: &str) -> OutlookDraft {
     OutlookDraft {
         id: format!("AAk-b_c={subject}"),
         subject: subject.into(),
-        has_text: true,
+        text: "Hello".into(),
+        quote: true,
+        ..OutlookDraft::default()
     }
 }
 
@@ -146,6 +148,12 @@ async fn send_is_pressed_once_on_the_drafts_page() {
         assert!(Instant::now() < end, "Chromium did not start");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let unwanted = browser.open_outlook_draft(draft("Plan")).await;
+    assert!(
+        matches!(unwanted, Err(NotPressed::Page(_))),
+        "a browser the app stopped, or never started, is left alone"
+    );
+    browser.ensure_running().await.unwrap();
     let presses = || {
         std::fs::read_to_string(at.join("pressed"))
             .unwrap_or_default()
@@ -154,27 +162,35 @@ async fn send_is_pressed_once_on_the_drafts_page() {
     let open_pages = async || browser.tabs().await.unwrap().len();
     let before = open_pages().await;
 
-    let sent = browser.press_outlook_send(draft("Plan")).await.unwrap();
+    let sent = browser.open_outlook_draft(draft("Plan")).await.unwrap();
     assert_eq!(open_pages().await, before, "the app does not see the tab");
+    assert_eq!(presses(), 0, "opening sends nothing");
+    sent.press().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!sent.asking().await);
     sent.close().await;
     assert_eq!(presses(), 1);
     assert_eq!(open_pages().await, before, "the tab is closed");
 
-    let held = browser.press_outlook_send(draft("ask")).await.unwrap();
+    let held = browser.open_outlook_draft(draft("ask")).await.unwrap();
+    held.press().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(held.asking().await);
+    assert!(held.press().await.is_err(), "not over a question");
     held.close().await;
     assert_eq!(presses(), 2);
 
-    let other = OutlookDraft {
-        subject: "Another".into(),
+    // The page shows an older version of the text.
+    let edited = OutlookDraft {
+        text: "Hello again".into(),
         ..draft("Plan")
     };
-    let refused = browser.press_outlook_send(other).await;
-    assert!(matches!(refused, Err(NotPressed::Page(_))));
+    let refused = browser.open_outlook_draft(edited).await;
+    assert!(matches!(
+        refused,
+        Err(NotPressed::Page("not the text saved"))
+    ));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(presses(), 2, "another draft is not sent");
+    assert_eq!(presses(), 2, "it is not sent");
     assert_eq!(open_pages().await, before);
 }

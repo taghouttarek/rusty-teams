@@ -20,16 +20,25 @@ const ENDPOINT_NAME: &str = "the browser's debugging pipe";
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 type PipeSource = Arc<dyn Fn() -> Option<PipeConnection> + Send + Sync>;
+type HiddenTab = Arc<dyn Fn() -> Option<String> + Send + Sync>; // fork: mail
 
 /// Serves the session over whatever pipe the browser has now: a relaunch (headless to the
 /// sign-in window and back) brings a new pipe, and the next `open` uses it.
 pub struct PipeTransport {
     pipe: PipeSource,
+    /// A tab that is not the session's (a mail being sent from Outlook's page).
+    hidden: HiddenTab, // fork: mail
 }
 
 impl PipeTransport {
     pub fn new(browser: crate::browser::Browser) -> Self {
-        PipeTransport::with_source(Arc::new(move || browser.pipe()))
+        // fork: mail
+        let mail = browser.clone();
+        PipeTransport {
+            hidden: Arc::new(move || mail.send_tab()),
+            ..PipeTransport::with_source(Arc::new(move || browser.pipe()))
+        }
+        // fork: mail end
     }
 
     /// A transport with no browser behind it: every call fails as "not running", and nothing
@@ -39,7 +48,10 @@ impl PipeTransport {
     }
 
     pub(crate) fn with_source(pipe: PipeSource) -> Self {
-        PipeTransport { pipe }
+        PipeTransport {
+            pipe,
+            hidden: Arc::new(|| None), // fork: mail
+        }
     }
 
     fn pipe(&self) -> Result<PipeConnection> {
@@ -56,6 +68,7 @@ impl PipeTransport {
             pipe.call("Target.getTargets", json!({}), None),
         )
         .await?;
+        let hidden = (self.hidden)(); // fork: mail
         Ok(answer
             .get("targetInfos")
             .and_then(Value::as_array)
@@ -68,6 +81,7 @@ impl PipeTransport {
                     info.get("url")?.as_str()?.to_owned(),
                 ))
             })
+            .filter(|(id, _)| hidden.as_ref() != Some(id)) // fork: mail
             .collect())
     }
 
@@ -459,6 +473,24 @@ mod tests {
             Err(Error::Cdp(_))
         ));
     }
+
+    // fork: mail
+    #[tokio::test]
+    async fn the_sign_in_of_a_mail_tab_is_not_the_sessions() {
+        const LOGIN: &str = "https://login.microsoftonline.com/common/oauth2/authorize";
+        let (pipe, _chromium) = FakeChromium::start(vec![("TEAMS", TEAMS), ("MAIL", LOGIN)]);
+        let mut transport = transport(&pipe);
+        assert!(
+            soon(transport.diagnose(&App::ALL))
+                .await
+                .unwrap()
+                .login_pending
+        );
+        transport.hidden = Arc::new(|| Some("MAIL".into()));
+        let diagnosis = soon(transport.diagnose(&App::ALL)).await.unwrap();
+        assert!(!diagnosis.login_pending && diagnosis.app_tab_open);
+    }
+    // fork: mail end
 
     #[tokio::test]
     async fn wake_navigates_a_parked_tab_back_and_reloads_a_running_one() {

@@ -55,6 +55,9 @@ change would then conflict with the fork.
   sent inside the message (`cid:`) show at once, since they come with the mail.
 - Send is offered only when a `Mail.Send` token can be had (and in `--demo`). Without it, drafts
   go to Outlook's Drafts folder and are sent from Outlook.
+  Changed on 25 Dec 2026: without the token, Send opens the saved draft on Outlook's own page in
+  the hidden sign-in browser and presses Send there, once. Reading and writing stay native. The
+  price is a dependency on Outlook's page; it fails closed (`docs/fork-mail.md`).
 - Upstream files change only in small `// fork: mail` blocks. Most of the code is in new files.
   A wiring test fails if Mail is unwired.
 
@@ -64,7 +67,8 @@ change would then conflict with the fork.
   changes never conflict with Mail's.
 - Mail costs nothing until it is opened: no entity, no database and no polling.
 - Two databases per account. Sign-out and `--account` handle both, and tests cover them.
-- Without `Mail.Send`, the user finishes sending in Outlook. The app does not borrow another
+- Without `Mail.Send`, and where the hidden browser cannot send (Firefox, Windows, MCAS), the
+  user finishes sending in Outlook. The app does not borrow another
   client id to get that permission.
 - Not in this version:
   - shared mailboxes, rules, editing categories, a rich signature editor, S/MIME and permanent

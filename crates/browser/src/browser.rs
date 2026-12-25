@@ -1237,7 +1237,7 @@ impl Browser {
     }
 
     // fork: mail
-    fn send_tab(&self) -> Option<String> {
+    pub(crate) fn send_tab(&self) -> Option<String> {
         self.inner.send_tab.lock().ok()?.clone()
     }
 
@@ -1254,6 +1254,10 @@ impl Browser {
         {
             *held = None;
         }
+    }
+
+    pub(crate) fn operation(&self) -> &Mutex<()> {
+        &self.inner.operation
     }
 
     pub(crate) fn send_lock(&self) -> Arc<Mutex<()>> {
