@@ -135,6 +135,35 @@ impl Devtools {
         }
     }
 
+    // fork: mail
+    /// Opens an empty tab and returns its target id.
+    pub(crate) async fn open_blank_tab(&self, timeout: Duration) -> Result<String, BrowserError> {
+        let (answer, key) = match self {
+            Devtools::Port(port) => {
+                let response =
+                    http::request(*port, "PUT", "/json/new?about:blank", timeout).await?;
+                let answer = serde_json::from_slice(&response.body)
+                    .map_err(|error| BrowserError::Parse(error.to_string()))?;
+                (answer, "id")
+            }
+            Devtools::Pipe(pipe) => {
+                let answer = within(
+                    timeout,
+                    "Target.createTarget",
+                    pipe.call("Target.createTarget", json!({ "url": "about:blank" }), None),
+                )
+                .await?;
+                (answer, "targetId")
+            }
+        };
+        answer
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Parse("the new tab has no id".into()))
+    }
+    // fork: mail end
+
     pub(crate) async fn close_tab(&self, id: &str) -> Result<(), BrowserError> {
         match self {
             Devtools::Port(port) => {

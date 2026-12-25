@@ -766,6 +766,12 @@ impl crate::browser_control::BrowserControl for BrowserHost {
         self.0.personal_follow_retry.store(true, Ordering::SeqCst);
     }
 
+    // fork: mail
+    fn outlook_sender(&self) -> Option<Arc<dyn mail::WebSender>> {
+        crate::outlook_page::sender(self.browser()?)
+    }
+    // fork: mail end
+
     fn carry_personal_session(&self) -> session::BoxFuture<'_, ()> {
         let host = self.clone();
         Box::pin(async move {

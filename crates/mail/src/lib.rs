@@ -14,6 +14,7 @@ mod mail_store;
 mod mail_sync;
 mod outbox;
 mod search;
+mod web_send;
 
 pub use actions::{PendingAction, Replay, Triage, Undo, replay_actions};
 pub use api::{ApiError, Limited, MailApi};
@@ -30,3 +31,4 @@ pub use outbox::{
     save_to_outlook, save_waiting_drafts, send_draft,
 };
 pub use search::{HitSource, SearchHit, SearchQuery, highlight, merge_hits};
+pub use web_send::{NotPressed, PressedPage, WebDraft, WebFuture, WebSender};

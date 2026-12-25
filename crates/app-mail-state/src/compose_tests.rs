@@ -451,3 +451,31 @@ fn files_change_in_the_order_the_user_did_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(sent_count(&mail, cx), before + 1);
 }
+
+struct Page;
+
+impl mail::WebSender for Page {
+    fn press_send(
+        &self,
+        _: mail::WebDraft,
+    ) -> mail::WebFuture<'_, Result<Box<dyn mail::PressedPage>, mail::NotPressed>> {
+        Box::pin(async { Err(mail::NotPressed::Page) })
+    }
+}
+
+#[gpui_kit::test]
+fn outlooks_page_sends_only_where_graph_may_not(cx: &mut TestAppContext) {
+    let (_, mail) = opened(cx);
+    let page = || Some(Arc::new(Page) as Arc<dyn mail::WebSender>);
+    for (granted, page, can_send, by_page) in [
+        (false, None, false, false),
+        (false, page(), true, true),
+        (true, page(), true, false),
+    ] {
+        mail.update(cx, |mail, _| {
+            mail.set_sending(granted, page);
+            assert_eq!(mail.can_send(), can_send);
+            assert_eq!(mail.web_sender.is_some(), by_page);
+        });
+    }
+}

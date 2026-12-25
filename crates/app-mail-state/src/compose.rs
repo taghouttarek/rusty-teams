@@ -126,7 +126,8 @@ impl MailState {
         !self.mode.read_only && self.store.is_some()
     }
 
-    /// Sending is offered: the session holds `Mail.Send`, or this is the demo.
+    /// Sending is offered: the session holds `Mail.Send`, Outlook's page can send for it, or
+    /// this is the demo.
     pub fn can_send(&self) -> bool {
         self.can_compose() && self.compose.can_send
     }
@@ -258,12 +259,9 @@ impl MailState {
                 };
                 this.compose.rights_known = can_send.is_ok() && me.is_some();
                 match can_send {
-                    Ok(can_send) => {
-                        this.compose.can_send = can_send;
-                        log::info!(
-                            "mail: sending {}",
-                            if can_send { "granted" } else { "not granted" }
-                        );
+                    Ok(granted) => {
+                        let page = this.outlook_page(cx);
+                        this.set_sending(granted, page);
                     }
                     Err(error) => log::info!("mail: sending not known yet: {error}"),
                 }
@@ -275,6 +273,25 @@ impl MailState {
             .ok();
         })
         .detach();
+    }
+
+    fn outlook_page(&self, cx: &App) -> Option<Arc<dyn mail::WebSender>> {
+        let app = self.app.upgrade()?;
+        app.read(cx).browser.as_ref()?.outlook_sender()
+    }
+
+    /// Graph sends where Microsoft grants it; Outlook's own page is for the others.
+    pub(crate) fn set_sending(&mut self, granted: bool, page: Option<Arc<dyn mail::WebSender>>) {
+        self.web_sender = page.filter(|_| !granted);
+        self.compose.can_send = granted || self.web_sender.is_some();
+        log::info!(
+            "mail: sending {}",
+            match (granted, &self.web_sender) {
+                (true, _) => "granted",
+                (false, Some(_)) => "not granted, Outlook's page sends",
+                (false, None) => "not granted",
+            }
+        );
     }
 
     // ---- starting and editing ----
@@ -1244,9 +1261,13 @@ impl MailState {
             return;
         };
         let signature = Some(self.compose.signature.clone()).filter(|text| !text.is_empty());
+        let web = self.web_sender.clone();
         let sending = app_base::runtime::spawn({
             let local_id = local_id.clone();
-            async move { mail::send_draft(&*api, &store, &local_id, signature.as_deref()).await }
+            async move {
+                let signature = signature.as_deref();
+                mail::send_draft(&*api, &store, &local_id, signature, web.as_deref()).await
+            }
         });
         cx.spawn(async move |this, cx| {
             let outcome = sending.await;

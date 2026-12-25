@@ -12,6 +12,7 @@ mod firefox_exceptions;
 mod host;
 mod http;
 mod launch;
+mod outlook_send; // fork: mail
 mod pipe;
 mod pipe_transport;
 mod process;
@@ -35,6 +36,7 @@ pub use launch::{
     ArgumentSpec, LaunchRequest, Launcher, Owner, SystemLauncher, chrome_arguments,
     firefox_arguments, firefox_port, own_port, own_port_with_fallbacks, user_agent,
 };
+pub use outlook_send::{NotPressed, OutlookDraft, PressedSend}; // fork: mail
 pub use pipe::PipeConnection;
 pub use pipe_transport::PipeTransport;
 pub use process::stop_browsers_holding;

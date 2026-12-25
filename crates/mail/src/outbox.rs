@@ -8,6 +8,7 @@ use crate::api::{ApiError, MailApi};
 use crate::drafts::{DraftState, LocalDraft};
 use crate::error::{Error, Result};
 use crate::mail_store::MailStore;
+use crate::web_send::{NotPressed, Pressed, WebDraft, WebSender, confirm};
 
 /// Brings Outlook's draft in step with the local one: makes it (from `createReply` and the
 /// like for an answer), writes the content, uploads the files it lacks, then takes off the
@@ -155,12 +156,14 @@ pub enum SendOutcome {
     NotSent(ApiError),
 }
 
-/// Saves the draft to Outlook, then sends it, once.
+/// Saves the draft to Outlook, then sends it, once: from Outlook's page with `web`, else by
+/// Graph.
 pub async fn send_draft<A: MailApi>(
     api: &A,
     store: &MailStore,
     local_id: &str,
     signature: Option<&str>,
+    web: Option<&dyn WebSender>,
 ) -> Result<SendOutcome> {
     let saved = match save_to_outlook(api, store, local_id, signature).await {
         Ok(Some(draft)) => draft,
@@ -178,20 +181,45 @@ pub async fn send_draft<A: MailApi>(
     // From here the outcome is unknown until the answer comes: a quit or a crash now leaves
     // the draft marked so, never as one to send again.
     store.set_draft_state(local_id, DraftState::Unknown)?;
-    match api.send_draft(&server_id).await {
-        Ok(()) => {
-            store.remove_local_draft(local_id)?;
-            Ok(SendOutcome::Sent)
-        }
-        // The request may have reached Outlook before the answer was lost; a server error
-        // (a gateway timeout, say) may come after Exchange took it.
-        Err(ApiError::Offline { .. } | ApiError::Refused { status: 500..=599 }) => {
-            Ok(SendOutcome::Unknown)
-        }
-        Err(error) => {
-            store.set_draft_state(local_id, DraftState::Failed)?;
-            Ok(SendOutcome::NotSent(error))
-        }
+    let outcome = match web {
+        Some(web) => send_from_page(api, web, server_id, &saved).await,
+        None => match api.send_draft(&server_id).await {
+            Ok(()) => SendOutcome::Sent,
+            // The request may have reached Outlook before the answer was lost; a server error
+            // (a gateway timeout, say) may come after Exchange took it.
+            Err(ApiError::Offline { .. } | ApiError::Refused { status: 500..=599 }) => {
+                SendOutcome::Unknown
+            }
+            Err(error) => SendOutcome::NotSent(error),
+        },
+    };
+    match &outcome {
+        SendOutcome::Sent => store.remove_local_draft(local_id)?,
+        SendOutcome::Unknown => {}
+        SendOutcome::NotSent(_) => store.set_draft_state(local_id, DraftState::Failed)?,
+    }
+    Ok(outcome)
+}
+
+async fn send_from_page<A: MailApi>(
+    api: &A,
+    web: &dyn WebSender,
+    server_id: String,
+    draft: &LocalDraft,
+) -> SendOutcome {
+    let shown = WebDraft {
+        server_id: server_id.clone(),
+        subject: draft.subject.clone(),
+        has_text: !draft.body_text.trim().is_empty(),
+    };
+    match web.press_send(shown).await {
+        Ok(page) => match confirm(api, &server_id, page).await {
+            Pressed::Left => SendOutcome::Sent,
+            Pressed::Held => SendOutcome::NotSent(ApiError::Unexpected),
+            Pressed::Unknown => SendOutcome::Unknown,
+        },
+        Err(NotPressed::SignIn) => SendOutcome::NotSent(ApiError::SignIn),
+        Err(NotPressed::Page) => SendOutcome::NotSent(ApiError::Unexpected),
     }
 }
 
@@ -277,6 +305,7 @@ mod outbox_tests {
     use crate::api::ApiResult;
     use crate::compose::ComposeKind;
     use crate::drafts::DraftFile;
+    use crate::web_send::{PressedPage, WebFuture};
 
     /// Outlook as far as drafts go, recording every call.
     #[derive(Default)]
@@ -289,6 +318,8 @@ mod outbox_tests {
         while_uploading: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         remove_answer: Mutex<Option<ApiResult<()>>>,
         save_answer: Mutex<Option<ApiResult<()>>>,
+        /// Whether the draft is still one, look by look; the last answer stays.
+        still_draft: Mutex<Vec<ApiResult<bool>>>,
     }
 
     impl Outlook {
@@ -356,6 +387,16 @@ mod outbox_tests {
         async fn send_draft(&self, draft_id: &str) -> ApiResult<()> {
             self.record(format!("send {draft_id}"));
             self.send_answer.lock().unwrap().take().unwrap_or(Ok(()))
+        }
+        async fn is_draft(&self, _: &str) -> ApiResult<bool> {
+            let mut answers = self.still_draft.lock().unwrap();
+            if answers.len() > 1 {
+                return answers.remove(0);
+            }
+            answers
+                .first()
+                .cloned()
+                .unwrap_or(Err(ApiError::Unexpected))
         }
         async fn add_attachment(
             &self,
@@ -491,10 +532,158 @@ mod outbox_tests {
         let store = MailStore::open_in_memory().unwrap();
         reply(&store);
         let outlook = Outlook::default();
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(outcome, SendOutcome::Sent);
         assert!(store.local_draft("local-1").unwrap().is_none());
         assert_eq!(outlook.calls().last().unwrap(), "send server-1");
+    }
+
+    /// Outlook's page as a script: what a press gives, and whether it then asks something.
+    #[derive(Default)]
+    struct Page {
+        refused: Option<NotPressed>,
+        asking: bool,
+        pressed: Mutex<Vec<WebDraft>>,
+        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct Shown {
+        asking: bool,
+        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WebSender for Page {
+        fn press_send(
+            &self,
+            draft: WebDraft,
+        ) -> WebFuture<'_, std::result::Result<Box<dyn PressedPage>, NotPressed>> {
+            Box::pin(async move {
+                if let Some(refused) = self.refused {
+                    return Err(refused);
+                }
+                self.pressed.lock().unwrap().push(draft);
+                Ok(Box::new(Shown {
+                    asking: self.asking,
+                    closed: self.closed.clone(),
+                }) as Box<dyn PressedPage>)
+            })
+        }
+    }
+
+    impl PressedPage for Shown {
+        fn asking(&self) -> WebFuture<'_, bool> {
+            Box::pin(async { self.asking })
+        }
+        fn close(self: Box<Self>) -> WebFuture<'static, ()> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    /// Sends from `page` on a paused clock, so the waits take no time.
+    fn send_on(page: &Page, answers: Vec<ApiResult<bool>>) -> (MailStore, Outlook, SendOutcome) {
+        let store = MailStore::open_in_memory().unwrap();
+        reply(&store);
+        let outlook = Outlook::default();
+        *outlook.still_draft.lock().unwrap() = answers;
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(send_draft(&outlook, &store, "local-1", None, Some(page)))
+            .unwrap();
+        assert!(
+            !outlook.calls().iter().any(|call| call.starts_with("send")),
+            "Graph is not asked to send"
+        );
+        (store, outlook, outcome)
+    }
+
+    fn state(store: &MailStore) -> Option<DraftState> {
+        store
+            .local_draft("local-1")
+            .unwrap()
+            .map(|draft| draft.state)
+    }
+
+    #[test]
+    fn a_mail_sent_from_outlooks_page_counts_once_outlook_says_it_left() {
+        let page = Page::default();
+        // Still a draft at first: Outlook's own undo send holds it back.
+        let (store, outlook, outcome) = send_on(
+            &page,
+            vec![Ok(true), Err(ApiError::SignIn), Ok(true), Ok(false)],
+        );
+        assert_eq!(outcome, SendOutcome::Sent);
+        assert_eq!(state(&store), None);
+        assert_eq!(
+            *page.pressed.lock().unwrap(),
+            [WebDraft {
+                server_id: "server-1".into(),
+                subject: "RE: Plan".into(),
+                has_text: true,
+            }],
+            "pressed once"
+        );
+        assert_eq!(
+            outlook.calls().last().unwrap(),
+            "attach server-1 plan.txt 4",
+            "Outlook has the files first"
+        );
+        assert!(page.closed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_draft_gone_after_the_press_was_sent() {
+        let gone = vec![Err(ApiError::Refused { status: 404 })];
+        assert_eq!(send_on(&Page::default(), gone).2, SendOutcome::Sent);
+    }
+
+    #[test]
+    fn a_page_that_never_pressed_send_leaves_the_draft_to_send_again() {
+        for (refused, error) in [
+            (NotPressed::SignIn, ApiError::SignIn),
+            (NotPressed::Page, ApiError::Unexpected),
+        ] {
+            let page = Page {
+                refused: Some(refused),
+                ..Page::default()
+            };
+            let (store, _, outcome) = send_on(&page, vec![Ok(true)]);
+            assert_eq!(outcome, SendOutcome::NotSent(error));
+            assert_eq!(state(&store), Some(DraftState::Failed));
+        }
+    }
+
+    #[test]
+    fn a_question_on_outlooks_page_means_not_sent() {
+        let page = Page {
+            asking: true,
+            ..Page::default()
+        };
+        let (store, _, outcome) = send_on(&page, vec![Ok(true)]);
+        assert_eq!(outcome, SendOutcome::NotSent(ApiError::Unexpected));
+        assert_eq!(state(&store), Some(DraftState::Failed));
+        assert!(page.closed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_pressed_send_without_a_clear_answer_is_unknown() {
+        for answer in [Ok(true), Err(ApiError::Offline { maybe_sent: false })] {
+            let page = Page::default();
+            let (store, _, outcome) = send_on(&page, vec![answer]);
+            assert_eq!(outcome, SendOutcome::Unknown);
+            assert_eq!(state(&store), Some(DraftState::Unknown));
+            assert_eq!(page.pressed.lock().unwrap().len(), 1, "never pressed twice");
+        }
+        // A question, but Outlook cannot be asked whether the draft is still there.
+        let page = Page {
+            asking: true,
+            ..Page::default()
+        };
+        let offline = vec![Err(ApiError::Offline { maybe_sent: false })];
+        assert_eq!(send_on(&page, offline).2, SendOutcome::Unknown);
     }
 
     #[test]
@@ -503,7 +692,7 @@ mod outbox_tests {
         reply(&store);
         let outlook = Outlook::default();
         *outlook.send_answer.lock().unwrap() = Some(Err(ApiError::Offline { maybe_sent: true }));
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(outcome, SendOutcome::Unknown);
         let kept = store.local_draft("local-1").unwrap().unwrap();
         assert_eq!(kept.state, DraftState::Unknown);
@@ -532,7 +721,7 @@ mod outbox_tests {
             let store = store.clone();
             move || store.remove_draft_file("f1").unwrap()
         }));
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(outcome, SendOutcome::Sent);
         let calls = outlook.calls();
         let at = |call: &str| calls.iter().position(|made| made == call);
@@ -548,11 +737,11 @@ mod outbox_tests {
         block_on(save_to_outlook(&outlook, &store, "local-1", None)).unwrap();
         store.remove_draft_file("f1").unwrap();
         *outlook.remove_answer.lock().unwrap() = Some(Err(ApiError::Refused { status: 500 }));
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert!(matches!(outcome, SendOutcome::NotSent(_)));
         assert!(!outlook.calls().contains(&"send server-1".to_owned()));
         // The removal is not forgotten: the next send makes it first.
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(outcome, SendOutcome::Sent);
         assert!(store.draft_file_removals("local-1").unwrap().is_empty());
     }
@@ -657,7 +846,7 @@ mod outbox_tests {
         reply(&store);
         let outlook = Outlook::default();
         *outlook.send_answer.lock().unwrap() = Some(Err(ApiError::Refused { status: 504 }));
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(outcome, SendOutcome::Unknown);
         assert_eq!(
             store.local_draft("local-1").unwrap().unwrap().state,
@@ -671,7 +860,7 @@ mod outbox_tests {
         reply(&store);
         let outlook = Outlook::default();
         *outlook.send_answer.lock().unwrap() = Some(Err(ApiError::Refused { status: 403 }));
-        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None, None)).unwrap();
         assert_eq!(
             outcome,
             SendOutcome::NotSent(ApiError::Refused { status: 403 })

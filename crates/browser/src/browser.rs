@@ -123,6 +123,11 @@ struct Inner {
     /// The app's end of the debugging pipe of the browser it started last, for Chromium on
     /// Linux and macOS. Replaced on every launch; closed once that browser is gone.
     pipe: std::sync::Mutex<Option<PipeConnection>>,
+    // fork: mail
+    /// The tab `outlook_send` works in; [`Browser::tabs`] leaves it out.
+    send_tab: std::sync::Mutex<Option<String>>,
+    send_lock: Arc<Mutex<()>>,
+    // fork: mail end
 }
 
 #[derive(Clone)]
@@ -284,6 +289,8 @@ impl Browser {
                 login_hint: std::sync::OnceLock::new(),
                 apps,
                 pipe: std::sync::Mutex::new(None),
+                send_tab: std::sync::Mutex::new(None), // fork: mail
+                send_lock: Arc::default(),             // fork: mail
             }),
         }
     }
@@ -327,7 +334,7 @@ impl Browser {
 
     /// The channel to the running Chromium: its pipe, or its port. `None` while a pipe
     /// browser is not running.
-    fn devtools(&self) -> Option<Devtools> {
+    pub(crate) fn devtools(&self) -> Option<Devtools> {
         if self.inner.config.uses_pipe() {
             self.pipe().map(Devtools::Pipe)
         } else {
@@ -493,6 +500,7 @@ impl Browser {
             })?;
             targets::parse_tabs(&devtools.target_list().await?)?
         };
+        let tabs = self.without_send_tab(tabs); // fork: mail
         self.note_mcas(&tabs);
         Ok(tabs)
     }
@@ -1200,6 +1208,11 @@ impl Browser {
     }
 
     async fn sleep_still_allowed(&self, still_idle: impl FnOnce() -> bool + Send) -> bool {
+        // fork: mail (a mail being sent keeps the browser up)
+        if self.send_tab().is_some() {
+            return false;
+        }
+        // fork: mail end
         if !still_idle() || self.is_visible_managed() || self.is_asleep() {
             return false;
         }
@@ -1222,6 +1235,42 @@ impl Browser {
         }
         true
     }
+
+    // fork: mail
+    fn send_tab(&self) -> Option<String> {
+        self.inner.send_tab.lock().ok()?.clone()
+    }
+
+    pub(crate) fn set_send_tab(&self, id: Option<String>) {
+        if let Ok(mut held) = self.inner.send_tab.lock() {
+            *held = id;
+        }
+    }
+
+    /// Only when it is still `id`: the next send may have its own tab already.
+    pub(crate) fn forget_send_tab(&self, id: &str) {
+        if let Ok(mut held) = self.inner.send_tab.lock()
+            && held.as_deref() == Some(id)
+        {
+            *held = None;
+        }
+    }
+
+    pub(crate) fn send_lock(&self) -> Arc<Mutex<()>> {
+        self.inner.send_lock.clone()
+    }
+
+    pub(crate) fn has_teams(&self) -> bool {
+        self.inner.apps.contains(&App::Teams)
+    }
+
+    fn without_send_tab(&self, mut tabs: Vec<Tab>) -> Vec<Tab> {
+        if let Some(id) = self.send_tab() {
+            tabs.retain(|tab| tab.id != id);
+        }
+        tabs
+    }
+    // fork: mail end
 
     pub fn is_asleep(&self) -> bool {
         self.inner.asleep.load(Ordering::SeqCst)
