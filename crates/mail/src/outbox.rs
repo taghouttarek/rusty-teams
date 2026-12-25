@@ -10,8 +10,9 @@ use crate::error::{Error, Result};
 use crate::mail_store::MailStore;
 
 /// Brings Outlook's draft in step with the local one: makes it (from `createReply` and the
-/// like for an answer), writes the content, then uploads the files it lacks. Returns the
-/// draft as it stands after.
+/// like for an answer), writes the content, uploads the files it lacks, then takes off the
+/// files removed here. Fails while a removed file is left there, so it is never sent. Returns
+/// the draft as it stands after.
 pub async fn save_to_outlook<A: MailApi>(
     api: &A,
     store: &MailStore,
@@ -49,19 +50,74 @@ pub async fn save_to_outlook<A: MailApi>(
         store.mark_draft_saved(local_id, version)?;
         draft.saved_version = Some(version);
     }
-    for file in draft
-        .files
-        .iter_mut()
-        .filter(|file| file.server_id.is_none())
-    {
-        let Some(bytes) = store.draft_file_bytes(&file.local_id)? else {
-            continue;
-        };
-        let attached = api.add_attachment(&server_id, file, &bytes).await?;
-        store.set_draft_file_server(&file.local_id, &attached.id)?;
-        file.server_id = Some(attached.id);
+    let mut files = Vec::with_capacity(draft.files.len());
+    for mut file in std::mem::take(&mut draft.files) {
+        if file.server_id.is_none() {
+            // Removed since the draft was read.
+            let Some(bytes) = store.draft_file_bytes(&file.local_id)? else {
+                continue;
+            };
+            let attached = api.add_attachment(&server_id, &file, &bytes).await?;
+            if !store.set_draft_file_server(local_id, &file.local_id, &attached.id)? {
+                continue;
+            }
+            file.server_id = Some(attached.id);
+        }
+        files.push(file);
+    }
+    draft.files = files;
+    for attachment in store.draft_file_removals(local_id)? {
+        match api.remove_attachment(&server_id, &attachment).await {
+            Ok(()) | Err(ApiError::Refused { status: 404 }) => {
+                store.draft_file_removed(local_id, &attachment)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(Some(draft))
+}
+
+/// A draft [`save_waiting_drafts`] tried.
+#[derive(Debug)]
+pub struct WaitingDraft {
+    pub local_id: String,
+    /// The version tried: a refused one is not tried again until it changes.
+    pub version: i64,
+    pub saved: Result<Option<LocalDraft>>,
+}
+
+/// Brings Outlook up to date with the closed drafts it is behind on: closed during another
+/// save, or while Outlook could not be reached. `skip` leaves a draft and version out. Stops
+/// at the first answer that says to try later.
+pub async fn save_waiting_drafts<A: MailApi>(
+    api: &A,
+    store: &MailStore,
+    signature: Option<&str>,
+    skip: impl Fn(&str, i64) -> bool,
+) -> Result<Vec<WaitingDraft>> {
+    let mut tried = Vec::new();
+    for draft in store.local_drafts()? {
+        // A send handles its own draft, and one that may have gone out is left alone.
+        if matches!(
+            draft.state,
+            DraftState::Sending { .. } | DraftState::Unknown
+        ) || skip(&draft.local_id, draft.updated_at)
+            || (draft.is_saved() && store.draft_file_removals(&draft.local_id)?.is_empty())
+        {
+            continue;
+        }
+        let saved = save_to_outlook(api, store, &draft.local_id, signature).await;
+        let later = matches!(&saved, Err(Error::Api(error)) if error.transient());
+        tried.push(WaitingDraft {
+            local_id: draft.local_id,
+            version: draft.updated_at,
+            saved,
+        });
+        if later {
+            break;
+        }
+    }
+    Ok(tried)
 }
 
 /// The Outlook category a draft gets when the user is done with it but the app may not send:
@@ -229,6 +285,10 @@ mod outbox_tests {
         send_answer: Mutex<Option<ApiResult<()>>>,
         /// Runs while Outlook makes a reply draft: the user acting meanwhile.
         while_making: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Runs while a file uploads.
+        while_uploading: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        remove_answer: Mutex<Option<ApiResult<()>>>,
+        save_answer: Mutex<Option<ApiResult<()>>>,
     }
 
     impl Outlook {
@@ -291,7 +351,7 @@ mod outbox_tests {
         }
         async fn save_draft(&self, draft_id: &str, content: &DraftContent) -> ApiResult<()> {
             self.record(format!("save {draft_id} {}", content.html));
-            Ok(())
+            self.save_answer.lock().unwrap().take().unwrap_or(Ok(()))
         }
         async fn send_draft(&self, draft_id: &str) -> ApiResult<()> {
             self.record(format!("send {draft_id}"));
@@ -304,6 +364,9 @@ mod outbox_tests {
             bytes: &[u8],
         ) -> ApiResult<MailAttachment> {
             self.record(format!("attach {draft_id} {} {}", file.name, bytes.len()));
+            if let Some(meanwhile) = self.while_uploading.lock().unwrap().take() {
+                meanwhile();
+            }
             Ok(MailAttachment {
                 id: format!("att-{}", file.local_id),
                 name: file.name.clone(),
@@ -312,6 +375,10 @@ mod outbox_tests {
                 is_inline: false,
                 content_id: None,
             })
+        }
+        async fn remove_attachment(&self, draft_id: &str, attachment_id: &str) -> ApiResult<()> {
+            self.record(format!("detach {draft_id} {attachment_id}"));
+            self.remove_answer.lock().unwrap().take().unwrap_or(Ok(()))
         }
     }
 
@@ -454,6 +521,134 @@ mod outbox_tests {
             store.local_draft("local-1").unwrap().unwrap().state,
             DraftState::Unknown
         );
+    }
+
+    #[test]
+    fn a_file_removed_while_it_uploads_does_not_stay_on_outlooks_draft() {
+        let store = std::sync::Arc::new(MailStore::open_in_memory().unwrap());
+        reply(&store);
+        let outlook = Outlook::default();
+        *outlook.while_uploading.lock().unwrap() = Some(Box::new({
+            let store = store.clone();
+            move || store.remove_draft_file("f1").unwrap()
+        }));
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        assert_eq!(outcome, SendOutcome::Sent);
+        let calls = outlook.calls();
+        let at = |call: &str| calls.iter().position(|made| made == call);
+        let detached = at("detach server-1 att-f1").expect("taken off Outlook's draft");
+        assert!(detached < at("send server-1").unwrap(), "before the send");
+    }
+
+    #[test]
+    fn a_mail_is_not_sent_while_a_removed_file_is_still_on_it() {
+        let store = MailStore::open_in_memory().unwrap();
+        reply(&store);
+        let outlook = Outlook::default();
+        block_on(save_to_outlook(&outlook, &store, "local-1", None)).unwrap();
+        store.remove_draft_file("f1").unwrap();
+        *outlook.remove_answer.lock().unwrap() = Some(Err(ApiError::Refused { status: 500 }));
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        assert!(matches!(outcome, SendOutcome::NotSent(_)));
+        assert!(!outlook.calls().contains(&"send server-1".to_owned()));
+        // The removal is not forgotten: the next send makes it first.
+        let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
+        assert_eq!(outcome, SendOutcome::Sent);
+        assert!(store.draft_file_removals("local-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_draft_outlook_is_behind_on_is_saved_later() {
+        let store = MailStore::open_in_memory().unwrap();
+        reply(&store);
+        let outlook = Outlook::default();
+        let waiting =
+            || block_on(save_waiting_drafts(&outlook, &store, None, |_, _| false)).unwrap();
+        *outlook.save_answer.lock().unwrap() = Some(Err(ApiError::Offline { maybe_sent: false }));
+        assert!(waiting()[0].saved.is_err());
+        let tried = waiting();
+        assert!(
+            tried[0]
+                .saved
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_saved()
+        );
+        assert!(waiting().is_empty(), "nothing left to save");
+        // One that may have been sent is not touched.
+        let mut draft = store.local_draft("local-1").unwrap().unwrap();
+        draft.updated_at += 1;
+        draft.state = DraftState::Unknown;
+        store.save_local_draft(&draft).unwrap();
+        assert!(waiting().is_empty());
+    }
+
+    #[test]
+    fn a_new_mail_keeps_the_conversation_outlook_gave_it() {
+        let store = MailStore::open_in_memory().unwrap();
+        let mut draft = LocalDraft::new("local-1".into(), ComposeKind::New, Utc::now());
+        store.save_local_draft(&draft).unwrap();
+        let made = MailDraft {
+            id: "server-1".into(),
+            conversation_id: Some("c9".into()),
+            subject: String::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            body: MailBody {
+                html: true,
+                content: String::new(),
+            },
+            web_link: None,
+        };
+        store.link_server_draft("local-1", &made).unwrap();
+        // The editor does not know it yet and saves once more.
+        draft.body_text = "Hello".into();
+        store.save_local_draft(&draft).unwrap();
+        let kept = store.local_draft("local-1").unwrap().unwrap();
+        assert_eq!(kept.conv_key.as_deref(), Some("c9"));
+    }
+
+    #[test]
+    fn a_draft_sent_from_outlook_leaves_this_device() {
+        let store = MailStore::open_in_memory().unwrap();
+        crate::demo::seed(&store, Utc::now(), 0).unwrap();
+        let sent = store.folder_id(WellKnownFolder::Sent).unwrap().unwrap();
+        reply(&store);
+        let outlook = Outlook::default();
+        block_on(save_to_outlook(&outlook, &store, "local-1", None)).unwrap();
+        assert!(store.drop_sent_drafts(|_| false).unwrap().is_empty());
+        // Outlook sent it: the same message, no draft any more.
+        reply_message_in(&store, &sent, "server-1");
+        assert!(store.drop_sent_drafts(|_| true).unwrap().is_empty());
+        assert_eq!(store.drop_sent_drafts(|_| false).unwrap(), ["local-1"]);
+        assert!(store.local_draft("local-1").unwrap().is_none());
+    }
+
+    fn reply_message_in(store: &MailStore, folder: &str, id: &str) {
+        let message = MailMessage {
+            id: id.into(),
+            conversation_id: Some("c1".into()),
+            folder_id: folder.into(),
+            subject: "RE: Plan".into(),
+            preview: "Yes".into(),
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            received: Utc::now(),
+            is_read: true,
+            flagged: false,
+            has_attachments: false,
+            importance: graph::Importance::Normal,
+            is_draft: false,
+            web_link: None,
+            reply_to: Vec::new(),
+        };
+        store
+            .apply_changes(folder, &[MailChange::Upsert(message)], None)
+            .unwrap();
     }
 
     #[test]

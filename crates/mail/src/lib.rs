@@ -26,7 +26,7 @@ pub use mail_store::{
 };
 pub use mail_sync::{FolderOutcome, SyncConfig, load_older, refresh_folders, sync_folder};
 pub use outbox::{
-    READY_CATEGORY, SendOutcome, deliver_locally, discard_draft, mark_ready, save_to_outlook,
-    send_draft,
+    READY_CATEGORY, SendOutcome, WaitingDraft, deliver_locally, discard_draft, mark_ready,
+    save_to_outlook, save_waiting_drafts, send_draft,
 };
 pub use search::{HitSource, SearchHit, SearchQuery, highlight, merge_hits};

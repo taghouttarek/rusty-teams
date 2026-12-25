@@ -396,6 +396,8 @@ impl MailState {
         if self.replay.is_none() {
             self.replay_now(cx);
         }
+        self.check_outlook_rights(cx);
+        self.save_waiting(cx);
         self.sync(None, cx);
         if self.visible
             && let Some(folder) = self.folder.clone()

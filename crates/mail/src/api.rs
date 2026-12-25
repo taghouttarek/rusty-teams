@@ -123,9 +123,10 @@ pub trait MailApi: Send + Sync + 'static {
 
     // Drafts and attachments. Fakes that only sync leave these out.
 
-    /// Whether sending is granted. Asks for a token; sends nothing.
-    fn can_send(&self) -> impl Future<Output = bool> + Send {
-        async { false }
+    /// Whether sending is granted; an error when it could not be told. Asks for a token;
+    /// sends nothing.
+    fn can_send(&self) -> impl Future<Output = ApiResult<bool>> + Send {
+        async { Ok(false) }
     }
     /// My own addresses (mail and sign-in name), which reply all leaves out.
     fn my_addresses(&self) -> impl Future<Output = ApiResult<Vec<String>>> + Send {
@@ -197,8 +198,8 @@ fn mapped<T>(result: graph::Result<T>) -> ApiResult<T> {
 }
 
 impl MailApi for Graph {
-    async fn can_send(&self) -> bool {
-        self.can_send_mail().await
+    async fn can_send(&self) -> ApiResult<bool> {
+        mapped(self.can_send_mail().await)
     }
 
     async fn my_addresses(&self) -> ApiResult<Vec<String>> {
@@ -423,10 +424,8 @@ impl<A: MailApi> MailApi for Limited<A> {
             .await
     }
 
-    async fn can_send(&self) -> bool {
-        self.run(|api| async move { Ok(api.can_send().await) })
-            .await
-            .unwrap_or(false)
+    async fn can_send(&self) -> ApiResult<bool> {
+        self.run(|api| async move { api.can_send().await }).await
     }
 
     async fn my_addresses(&self) -> ApiResult<Vec<String>> {

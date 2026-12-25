@@ -118,6 +118,11 @@ After the Done button, agents and MCP (`git diff --numstat --diff-filter=M origi
 - Every change is saved on this device after 0.4 s and to the Outlook draft after 5 s, so a
   draft survives a crash and shows in Outlook's Drafts. Leaving a conversation closes its answer
   and keeps it; coming back opens it again. Discard moves the Outlook copy to Deleted Items.
+- A closed draft Outlook is behind on is saved there on the next poll. A new mail opens again
+  from its row in Drafts. A draft sent from Outlook leaves this device once the sync shows it.
+- A file taken off a draft is kept in `draft_file_removals` (migration 0005) until Outlook has
+  removed it; a send waits for that. Known gap: when the answer to an upload is lost, the app
+  does not know that Outlook has the file, and uploads it again.
 - Formatting: bold, italic, underline, lists and links, typed as in chats or by Ctrl+B/I/U and
   the bar. Spelling uses the app's checker. Files by button, paste and drag, 35 MB each at most;
   over 3 MB they upload in a session.
@@ -158,8 +163,7 @@ After the Done button, agents and MCP (`git diff --numstat --diff-filter=M origi
   new-mail notifications (on), undo send (when this account can send), a plain-text signature.
   Kept in this account's `mail.sqlite3`, so sign-out removes them.
 - Grouping off: one row per message; a row opens that message; triage acts on it alone. An
-  answer started there is kept as a draft but does not reopen with its conversation, as it
-  does when grouped.
+  answer started there is kept as a draft and opens again from its row in Drafts.
 - Keys: Ctrl+7 opens Mail (from anywhere); in Mail, up/down move, Enter opens, Esc leaves the
   reading pane, Delete deletes, R reply, Shift+R reply all, Shift+F forward, N new mail, `/` or
   Ctrl+E search.

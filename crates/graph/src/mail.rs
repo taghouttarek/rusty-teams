@@ -395,11 +395,18 @@ impl Graph {
     }
 
     /// Whether the session can get a `Mail.Send` token. Asks for a token only; sends nothing.
-    pub async fn can_send_mail(&self) -> bool {
-        self.session()
+    ///
+    /// An error means it could not be told (no network, a tab still loading), not a refusal.
+    pub async fn can_send_mail(&self) -> Result<bool> {
+        let token = self
+            .session()
             .access_token(App::Teams, &Scope::graph(MAIL_SEND_SCOPE), false)
-            .await
-            .is_ok()
+            .await;
+        match token {
+            Ok(_) => Ok(true),
+            Err(error) if send_refused(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Outlook's draft of a reply, reply all or forward, in Drafts: recipients, subject and
@@ -907,9 +914,28 @@ pub fn parse_attachments(body: &Value) -> Vec<MailAttachment> {
         .collect()
 }
 
+/// The session answered that the app has no grant for the scope.
+fn send_refused(error: &session::Error) -> bool {
+    matches!(error, session::Error::LoginRequired(reason) if reason.contains("not granted"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_grant_means_mail_cannot_be_sent() {
+        let refused = "the Teams web app is not granted https://graph.microsoft.com/Mail.Send";
+        assert!(send_refused(&session::Error::LoginRequired(refused.into())));
+        assert!(!send_refused(&session::Error::LoginRequired(
+            "sign in in the browser window".into()
+        )));
+        assert!(!send_refused(&session::Error::NoAppTab));
+        assert!(!send_refused(&session::Error::NoFreshToken {
+            scope: "https://graph.microsoft.com/Mail.Send".into(),
+            detail: " (token refresh failed in teams: TypeError: Failed to fetch)".into(),
+        }));
+    }
 
     #[test]
     fn states_carry_read_and_flag_and_skip_what_lacks_them() {
