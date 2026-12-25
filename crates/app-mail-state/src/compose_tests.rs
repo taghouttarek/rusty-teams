@@ -405,14 +405,49 @@ fn a_draft_that_is_gone_does_not_block_reply(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let store = cx.update(|cx| mail.read(cx).store.clone().unwrap());
     store.remove_local_draft(&gone).unwrap();
-    for _ in 0..2 {
-        mail.update(cx, |mail, cx| {
-            mail.start_compose(ComposeKind::Reply, Some(source.clone()), cx)
-        });
-        cx.run_until_parked();
-    }
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source), cx)
+    });
+    cx.run_until_parked();
     cx.update(|cx| {
         let compose = mail.read(cx).compose().expect("a new answer opens");
         assert_ne!(compose.draft.local_id, gone);
     });
+}
+
+/// Attaching and removing right after each other leaves what the editor shows, and a send at
+/// once waits for both.
+#[gpui_kit::test]
+fn files_change_in_the_order_the_user_did_it(cx: &mut TestAppContext) {
+    let (_, mail) = opened(cx);
+    let source = newest(&mail, cx);
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source), cx)
+    });
+    let file = |name: &str| (name.to_owned(), "text/plain".to_owned(), b"text".to_vec());
+    let local_id = mail.update(cx, |mail, cx| {
+        mail.attach_files(vec![file("wrong.txt"), file("right.txt")], cx);
+        let draft = &mail.compose().unwrap().draft;
+        let (local_id, wrong) = (draft.local_id.clone(), draft.files[0].local_id.clone());
+        mail.remove_file(&wrong, cx);
+        local_id
+    });
+    // Written after the files were chosen: attaching must not put older text back.
+    write(&mail, "The right one", cx);
+    cx.run_until_parked();
+    let store = cx.update(|cx| mail.read(cx).store.clone().unwrap());
+    let kept = store.local_draft(&local_id).unwrap().unwrap();
+    let names: Vec<&str> = kept.files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["right.txt"]);
+    let before = sent_count(&mail, cx);
+    mail.update(cx, |mail, cx| {
+        mail.set_undo_send_seconds(0, cx);
+        mail.attach_files(vec![file("late.txt")], cx);
+        mail.send_compose(true, cx);
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(sent_count(&mail, cx), before + 1);
 }

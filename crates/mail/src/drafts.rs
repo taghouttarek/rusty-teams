@@ -205,6 +205,34 @@ impl MailStore {
         Ok(())
     }
 
+    /// Removes the drafts the user sent from Outlook: their message is no draft there any
+    /// more. One with text Outlook never got stays. Returns which went.
+    pub fn drop_sent_drafts(&self, busy: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let mut dropped = Vec::new();
+        for draft in self.local_drafts()? {
+            let Some(server_id) = draft.server_id.as_deref().filter(|_| draft.is_saved()) else {
+                continue;
+            };
+            if !busy(&draft.local_id)
+                && self
+                    .message(server_id)?
+                    .is_some_and(|message| !message.is_draft)
+            {
+                self.remove_local_draft(&draft.local_id)?;
+                dropped.push(draft.local_id);
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Writes the draft only if it is not kept yet.
+    pub fn keep_local_draft(&self, draft: &LocalDraft) -> Result<()> {
+        if self.local_draft(&draft.local_id)?.is_none() {
+            self.save_local_draft(draft)?;
+        }
+        Ok(())
+    }
+
     pub fn local_draft(&self, local_id: &str) -> Result<Option<LocalDraft>> {
         let connection = self.lock();
         let draft = connection

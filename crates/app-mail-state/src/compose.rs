@@ -12,7 +12,7 @@ use chrono::Utc;
 use gpui_kit::*;
 use graph::MailAddress;
 use mail::compose::{ComposeKind, SendWarning, reply_recipients, reply_subject, send_warnings};
-use mail::{DraftFile, DraftState, LocalDraft, MailStore, SendOutcome};
+use mail::{ApiError, DraftFile, DraftState, LocalDraft, MailStore, SendOutcome};
 
 use crate::{Api, MailState, error_kind};
 
@@ -71,6 +71,11 @@ struct Sending {
     _timer: Task<()>,
 }
 
+struct FileWork {
+    left: usize,
+    task: Task<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct ComposeSlot {
     open: Option<ComposeSession>,
@@ -78,11 +83,22 @@ pub(crate) struct ComposeSlot {
     local_save: Option<Task<()>>,
     server_save: Option<Task<()>>,
     server_saving: bool,
+    /// The signature and the drafts left from before are read: until then closed drafts wait,
+    /// or they would reach Outlook without the signature.
+    loaded: bool,
     server_again: bool,
     /// A draft closed while a save ran: Outlook gets it when that save ends.
     waiting_drafts: bool,
     /// Drafts Outlook refused, by version: tried again only once they change.
     refused_drafts: HashSet<(String, i64)>,
+    /// Files being added to or taken off a draft, in the order the user did it. A send waits
+    /// for them.
+    file_work: HashMap<String, FileWork>,
+    /// Drafts whose files on this device are not what the editor showed: not sent as they are.
+    file_failed: HashSet<String>,
+    /// Drafts sent, handed to Outlook or discarded: a save that ends late does not bring one
+    /// back.
+    gone: HashSet<String>,
     /// Mail waiting out undo send or being sent, oldest first. Each goes on its own.
     sending: Vec<Sending>,
     /// Drafts kept on this device, by their conversation and by Outlook's id of the draft
@@ -207,8 +223,10 @@ impl MailState {
                     this.compose.can_send = !mail::demo::sending_off();
                     this.compose.me = vec![DEMO_ME.1.into()];
                 }
+                this.compose.loaded = true;
                 cx.notify();
                 this.check_outlook_rights(cx);
+                this.save_waiting(cx);
             })
             .ok();
         })
@@ -293,7 +311,7 @@ impl MailState {
         if let Some(conv_key) = source.as_ref().map(|source| source.conv_key.clone())
             && let Some(local_id) = self.compose.drafts_by_conv.get(&conv_key).cloned()
         {
-            self.open_draft(local_id, cx);
+            self.open_draft_or(local_id, source.map(|source| (kind, source.id)), cx);
             return;
         }
         self.close_compose(cx);
@@ -327,6 +345,16 @@ impl MailState {
 
     /// Opens a draft kept on this device.
     pub fn open_draft(&mut self, local_id: String, cx: &mut Context<Self>) {
+        self.open_draft_or(local_id, None, cx);
+    }
+
+    /// Opens a draft; when it is gone, starts `answer` (its kind and message) afresh.
+    fn open_draft_or(
+        &mut self,
+        local_id: String,
+        answer: Option<(ComposeKind, String)>,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .compose
             .open
@@ -347,8 +375,15 @@ impl MailState {
             let mut draft = match reading.await {
                 Ok(Some(draft)) => draft,
                 Ok(None) => {
-                    // Gone meanwhile: Reply starts afresh.
-                    this.update(cx, |this, _| this.forget_draft(&local_id)).ok();
+                    this.update(cx, |this, cx| {
+                        this.forget_draft(&local_id);
+                        if let Some((kind, source)) = answer
+                            && this.compose.open.is_none()
+                        {
+                            this.start_compose(kind, Some(source), cx);
+                        }
+                    })
+                    .ok();
                     return;
                 }
                 Err(_) => return,
@@ -358,7 +393,12 @@ impl MailState {
                     return;
                 }
                 // Taken back from undo send, it is this conversation's draft again.
-                this.remember_draft(&draft);
+                for key in draft_keys(&draft) {
+                    this.compose
+                        .drafts_by_conv
+                        .insert(key.to_owned(), draft.local_id.clone());
+                }
+                this.compose.file_failed.remove(&draft.local_id);
                 // A draft that did not go out is written again.
                 if matches!(draft.state, DraftState::Held | DraftState::Failed) {
                     draft.state = DraftState::Editing;
@@ -458,23 +498,19 @@ impl MailState {
             .extend(added.iter().map(|(file, _)| file.clone()));
         open.refused_file = None;
         open.warnings.clear();
-        // The draft row must exist before its files.
+        // The draft row must exist before its files. Newer text in it stays.
         let draft = open.draft.clone();
-        let writing = cx.background_spawn(async move {
-            store.save_local_draft(&draft)?;
-            for (file, bytes) in &added {
-                store.add_draft_file(&draft_id, file, bytes)?;
-            }
-            mail::Result::Ok(())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = writing.await {
-                log::warn!("mail: a file was not kept: {}", error_kind(&error));
-            }
-            this.update(cx, |this, cx| this.save_to_outlook(Duration::ZERO, cx))
-                .ok();
-        })
-        .detach();
+        self.change_files(
+            draft_id.clone(),
+            move || {
+                store.keep_local_draft(&draft)?;
+                for (file, bytes) in &added {
+                    store.add_draft_file(&draft_id, file, bytes)?;
+                }
+                Ok(())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -484,17 +520,74 @@ impl MailState {
         };
         open.draft.files.retain(|file| file.local_id != file_id);
         let file_id = file_id.to_owned();
-        let removing = cx.background_spawn(async move { store.remove_draft_file(&file_id) });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = removing.await {
-                log::warn!("mail: a file was not removed: {}", error_kind(&error));
-            }
-            // The save takes it off Outlook's draft too.
-            this.update(cx, |this, cx| this.save_to_outlook(Duration::ZERO, cx))
-                .ok();
-        })
-        .detach();
+        let draft_id = open.draft.local_id.clone();
+        self.change_files(draft_id, move || store.remove_draft_file(&file_id), cx);
         cx.notify();
+    }
+
+    /// Changes the files of a draft on this device, after the changes before it, then brings
+    /// Outlook's copy in step.
+    fn change_files(
+        &mut self,
+        draft_id: String,
+        change: impl FnOnce() -> mail::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (left, before) = match self.compose.file_work.remove(&draft_id) {
+            Some(work) => (work.left, Some(work.task)),
+            None => (0, None),
+        };
+        let task = cx.spawn({
+            let draft_id = draft_id.clone();
+            async move |this, cx| {
+                if let Some(before) = before {
+                    before.await;
+                }
+                let changed = cx.background_spawn(async move { change() }).await;
+                this.update(cx, |this, cx| this.files_changed(&draft_id, changed, cx))
+                    .ok();
+            }
+        });
+        self.compose.file_work.insert(
+            draft_id,
+            FileWork {
+                left: left + 1,
+                task,
+            },
+        );
+    }
+
+    fn files_changed(&mut self, draft_id: &str, changed: mail::Result<()>, cx: &mut Context<Self>) {
+        if let Err(error) = changed {
+            log::warn!(
+                "mail: a draft's files were not kept: {}",
+                error_kind(&error)
+            );
+            self.compose.file_failed.insert(draft_id.to_owned());
+        }
+        if let Some(work) = self.compose.file_work.get_mut(draft_id) {
+            work.left -= 1;
+            if work.left == 0
+                && let Some(work) = self.compose.file_work.remove(draft_id)
+            {
+                // This runs inside that task: let it end on its own.
+                work.task.detach();
+            }
+        }
+        // Other files may be accepted where the last ones were refused.
+        self.compose.refused_drafts.retain(|(id, _)| id != draft_id);
+        if self.is_open(draft_id) {
+            self.save_to_outlook(Duration::ZERO, cx);
+        } else {
+            self.save_waiting(cx);
+        }
+    }
+
+    fn is_open(&self, local_id: &str) -> bool {
+        self.compose
+            .open
+            .as_ref()
+            .is_some_and(|open| open.draft.local_id == local_id)
     }
 
     // ---- saving ----
@@ -541,7 +634,7 @@ impl MailState {
         let (Some(api), Some(store)) = (self.api.clone(), self.store.clone()) else {
             return;
         };
-        if self.mode.read_only {
+        if self.mode.read_only || !self.compose.loaded {
             return;
         }
         if self.compose.server_saving {
@@ -556,8 +649,9 @@ impl MailState {
                     .refused_drafts
                     .contains(&(open.draft.local_id.clone(), open.draft.updated_at))
         }) {
+            // The closed ones go on the next poll: asking again right after a failure would
+            // never end.
             let local_id = open.draft.local_id.clone();
-            self.compose.waiting_drafts = true;
             self.save_to_outlook_now(local_id, cx);
             return;
         }
@@ -572,18 +666,23 @@ impl MailState {
         self.compose.server_saving = true;
         let signature = Some(self.compose.signature.clone()).filter(|text| !text.is_empty());
         let saving = app_base::runtime::spawn(async move {
-            mail::save_waiting_drafts(&*api, &store, signature.as_deref(), |id, version| {
-                open.as_deref() == Some(id)
-                    || sending.contains(id)
-                    || refused.contains(&(id.to_owned(), version))
-            })
-            .await
+            let busy = |id: &str| open.as_deref() == Some(id) || sending.contains(id);
+            let sent = store.drop_sent_drafts(busy)?;
+            let tried =
+                mail::save_waiting_drafts(&*api, &store, signature.as_deref(), |id, version| {
+                    busy(id) || refused.contains(&(id.to_owned(), version))
+                })
+                .await?;
+            mail::Result::Ok((sent, tried))
         });
         cx.spawn(async move |this, cx| {
             let tried = saving.await;
             this.update(cx, |this, cx| {
                 match tried {
-                    Ok(Ok(tried)) => {
+                    Ok(Ok((sent, tried))) => {
+                        for local_id in sent {
+                            this.forget_draft(&local_id);
+                        }
                         for draft in tried {
                             this.took_waiting(draft, cx);
                         }
@@ -634,7 +733,11 @@ impl MailState {
         {
             open.outlook = OutlookCopy::Behind;
         }
-        if !matches!(error, mail::Error::Api(error) if error.transient()) {
+        // Anything else (no network, a server error) is tried again on the next poll.
+        if matches!(
+            error,
+            mail::Error::Api(ApiError::Refused { status: 400..=499 } | ApiError::Unexpected)
+        ) {
             self.compose.refused_drafts.insert((local_id, version));
         }
         cx.notify();
@@ -653,6 +756,9 @@ impl MailState {
 
     /// The conversation of `draft` opens it again.
     fn remember_draft(&mut self, draft: &LocalDraft) {
+        if self.compose.gone.contains(&draft.local_id) {
+            return;
+        }
         for key in draft_keys(draft) {
             self.compose
                 .drafts_by_conv
@@ -663,6 +769,7 @@ impl MailState {
 
     fn forget_draft(&mut self, local_id: &str) {
         self.compose.drafts_by_conv.retain(|_, id| id != local_id);
+        self.compose.gone.insert(local_id.to_owned());
     }
 
     fn save_to_outlook(&mut self, delay: Duration, cx: &mut Context<Self>) {
@@ -696,6 +803,11 @@ impl MailState {
 
     fn save_to_outlook_now(&mut self, local_id: String, cx: &mut Context<Self>) {
         self.compose.server_save = None;
+        if self.compose.server_saving {
+            // Two saves at once would make the draft or its files twice.
+            self.compose.server_again = true;
+            return;
+        }
         let (Some(api), Some(store)) = (self.api.clone(), self.store.clone()) else {
             return;
         };
@@ -811,6 +923,7 @@ impl MailState {
         self.compose.local_save = None;
         self.compose.server_save = None;
         self.forget_draft(&open.draft.local_id);
+        self.compose.file_work.remove(&open.draft.local_id);
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -893,7 +1006,7 @@ impl MailState {
         local_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.compose.server_saving {
+        if self.compose.server_saving || self.compose.file_work.contains_key(&local_id) {
             // An Outlook save is running: a second one now would upload its files twice.
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SEND_RECHECK).await;
@@ -903,6 +1016,11 @@ impl MailState {
                 .ok();
             })
             .detach();
+            return;
+        }
+        if self.compose.file_failed.contains(&local_id) {
+            self.raise_notice(tr("mail.compose.ready_failed"), None, cx);
+            self.open_draft(local_id, cx);
             return;
         }
         self.compose.server_saving = true;
@@ -1068,11 +1186,29 @@ impl MailState {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if self.compose.server_saving {
+        if self.compose.server_saving || self.compose.file_work.contains_key(&local_id) {
             // An Outlook save is running: sending now would upload its files twice.
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SEND_RECHECK).await;
                 this.update(cx, |this, cx| this.deliver(local_id, cx)).ok();
+            })
+            .detach();
+            return;
+        }
+        if self.compose.file_failed.contains(&local_id) {
+            // The files kept are not the ones the user saw: the draft opens again instead.
+            self.compose.sending.remove(index);
+            let resetting = cx.background_spawn({
+                let local_id = local_id.clone();
+                async move { store.set_draft_state(&local_id, DraftState::Failed) }
+            });
+            cx.spawn(async move |this, cx| {
+                resetting.await.ok();
+                this.update(cx, |this, cx| {
+                    let outcome = SendOutcome::NotSent(ApiError::Unexpected);
+                    this.sent(local_id, Ok::<_, std::fmt::Error>(Ok(outcome)), cx)
+                })
+                .ok();
             })
             .detach();
             return;
@@ -1134,6 +1270,7 @@ impl MailState {
         match outcome {
             Ok(Ok(SendOutcome::Sent)) => {
                 log::info!("mail: sent");
+                self.forget_draft(&local_id);
                 self.poll_now(cx);
             }
             Ok(Ok(SendOutcome::Unknown)) => {

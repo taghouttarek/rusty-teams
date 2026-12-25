@@ -523,33 +523,20 @@ mod outbox_tests {
         );
     }
 
-    fn attach(store: &MailStore) {
-        let file = DraftFile {
-            local_id: "file-1".into(),
-            name: "salaries.pdf".into(),
-            content_type: "application/pdf".into(),
-            size: 3,
-            content_id: None,
-            server_id: None,
-        };
-        store.add_draft_file("local-1", &file, b"pdf").unwrap();
-    }
-
     #[test]
     fn a_file_removed_while_it_uploads_does_not_stay_on_outlooks_draft() {
         let store = std::sync::Arc::new(MailStore::open_in_memory().unwrap());
         reply(&store);
-        attach(&store);
         let outlook = Outlook::default();
         *outlook.while_uploading.lock().unwrap() = Some(Box::new({
             let store = store.clone();
-            move || store.remove_draft_file("file-1").unwrap()
+            move || store.remove_draft_file("f1").unwrap()
         }));
         let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
         assert_eq!(outcome, SendOutcome::Sent);
         let calls = outlook.calls();
         let at = |call: &str| calls.iter().position(|made| made == call);
-        let detached = at("detach server-1 att-file-1").expect("taken off Outlook's draft");
+        let detached = at("detach server-1 att-f1").expect("taken off Outlook's draft");
         assert!(detached < at("send server-1").unwrap(), "before the send");
     }
 
@@ -557,10 +544,9 @@ mod outbox_tests {
     fn a_mail_is_not_sent_while_a_removed_file_is_still_on_it() {
         let store = MailStore::open_in_memory().unwrap();
         reply(&store);
-        attach(&store);
         let outlook = Outlook::default();
         block_on(save_to_outlook(&outlook, &store, "local-1", None)).unwrap();
-        store.remove_draft_file("file-1").unwrap();
+        store.remove_draft_file("f1").unwrap();
         *outlook.remove_answer.lock().unwrap() = Some(Err(ApiError::Refused { status: 500 }));
         let outcome = block_on(send_draft(&outlook, &store, "local-1", None)).unwrap();
         assert!(matches!(outcome, SendOutcome::NotSent(_)));
@@ -623,6 +609,46 @@ mod outbox_tests {
         store.save_local_draft(&draft).unwrap();
         let kept = store.local_draft("local-1").unwrap().unwrap();
         assert_eq!(kept.conv_key.as_deref(), Some("c9"));
+    }
+
+    #[test]
+    fn a_draft_sent_from_outlook_leaves_this_device() {
+        let store = MailStore::open_in_memory().unwrap();
+        crate::demo::seed(&store, Utc::now(), 0).unwrap();
+        let sent = store.folder_id(WellKnownFolder::Sent).unwrap().unwrap();
+        reply(&store);
+        let outlook = Outlook::default();
+        block_on(save_to_outlook(&outlook, &store, "local-1", None)).unwrap();
+        assert!(store.drop_sent_drafts(|_| false).unwrap().is_empty());
+        // Outlook sent it: the same message, no draft any more.
+        reply_message_in(&store, &sent, "server-1");
+        assert!(store.drop_sent_drafts(|_| true).unwrap().is_empty());
+        assert_eq!(store.drop_sent_drafts(|_| false).unwrap(), ["local-1"]);
+        assert!(store.local_draft("local-1").unwrap().is_none());
+    }
+
+    fn reply_message_in(store: &MailStore, folder: &str, id: &str) {
+        let message = MailMessage {
+            id: id.into(),
+            conversation_id: Some("c1".into()),
+            folder_id: folder.into(),
+            subject: "RE: Plan".into(),
+            preview: "Yes".into(),
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            received: Utc::now(),
+            is_read: true,
+            flagged: false,
+            has_attachments: false,
+            importance: graph::Importance::Normal,
+            is_draft: false,
+            web_link: None,
+            reply_to: Vec::new(),
+        };
+        store
+            .apply_changes(folder, &[MailChange::Upsert(message)], None)
+            .unwrap();
     }
 
     #[test]
