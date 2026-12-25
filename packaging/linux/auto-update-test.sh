@@ -38,7 +38,7 @@ run() { # expected exit code, expected text, arguments
   [[ "$code" = "$want" && "$out" == *"$text"* ]] ||
     { echo "FAIL: wanted $want '$text', got $code: $out" >&2; exit 1; }
 }
-installs() { grep -c '^apt-get install' "$FIXTURE/calls" || true; }
+installs() { grep -c '^apt-get .*install' "$FIXTURE/calls" || true; }
 expect_installs() { [[ "$(installs)" = "$1" ]] || { echo "FAIL: $(installs) installs, wanted $1" >&2; exit 1; }; }
 
 export SUDO_OK=1 INSTALLED=0.11.0-1 LATEST="$releases/tag/v0.12.0"

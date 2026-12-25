@@ -19,6 +19,8 @@ case "${1:-}" in
 esac
 
 mkdir -p "$(dirname "$LOG")"
+# Gives up on a stalled connection: the timer does not start a run while one hangs.
+fetch() { curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 "$@"; }
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 notify() {
   if command -v notify-send >/dev/null; then
@@ -39,7 +41,7 @@ esac
 
 # The page of the newest release redirects to its tag. Unlike the API it has no hourly limit.
 # With no release yet it leads to the list of releases.
-page="$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' \
+page="$(fetch -o /dev/null -w '%{url_effective}' \
   "https://github.com/$REPO/releases/latest")" || { log "Could not reach GitHub."; exit 1; }
 case "$page" in
   */releases/tag/v[0-9]*) tag="${page##*/}" ;;
@@ -61,7 +63,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 for file in "$deb" SHA256SUMS; do
-  curl -fsSL --retry 3 -o "$tmp/$file" "$base/$file" || { log "Could not download $file."; exit 1; }
+  fetch -o "$tmp/$file" "$base/$file" || { log "Could not download $file."; exit 1; }
 done
 
 expected="$(awk -v name="$deb" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")"
@@ -86,7 +88,7 @@ fi
 
 # apt reads the file as its own user.
 chmod 755 "$tmp"
-if "${root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/$deb" >>"$LOG" 2>&1; then
+if "${root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y "$tmp/$deb" >>"$LOG" 2>&1; then
   log "Installed $PKG $latest."
   notify "Rusty Teams was updated to $latest" "Restart it to use the new version."
 else
