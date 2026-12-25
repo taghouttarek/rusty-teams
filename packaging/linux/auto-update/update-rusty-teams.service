@@ -1,0 +1,6 @@
+[Unit]
+Description=Update Rusty Teams from GitHub releases
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/update-rusty-teams

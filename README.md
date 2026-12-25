@@ -42,6 +42,8 @@ On Windows, run the installer from [Releases](https://github.com/danieldaeschle/
 
 A nightly updates to newer nightlies and then to the next release. Homebrew installs update with `brew upgrade`.
 
+The `.deb` from [this fork's releases](https://github.com/taghouttarek/rusty-teams/releases) can update itself every day: run `packaging/linux/auto-update/install.sh` once (`--remove` turns it off). It checks each download against the release's checksums. Installing needs `sudo` without a password; without that it only tells you about the update.
+
 ## Features
 
 <details>
