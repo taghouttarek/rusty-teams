@@ -77,6 +77,8 @@ pub struct MailState {
     database: Option<PathBuf>,
     store: Option<Arc<MailStore>>,
     api: Option<Arc<Api>>,
+    /// Presses Send on Outlook's page, for an account that may not send through Graph.
+    pub(crate) web_sender: Option<Arc<dyn mail::WebSender>>,
     status: MailStatus,
     folders: Vec<FolderRow>,
     folder: Option<String>,
@@ -190,6 +192,7 @@ impl MailState {
             database,
             store: None,
             api,
+            web_sender: None,
             status: MailStatus::Opening,
             folders: Vec::new(),
             folder: None,

@@ -5942,6 +5942,7 @@ dependencies = [
  "graph",
  "log",
  "rusqlite",
+ "scraper",
  "serde_json",
  "session",
  "store",

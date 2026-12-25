@@ -766,6 +766,12 @@ impl crate::browser_control::BrowserControl for BrowserHost {
         self.0.personal_follow_retry.store(true, Ordering::SeqCst);
     }
 
+    // fork: mail
+    fn outlook_sender(&self) -> Option<Arc<dyn mail::WebSender>> {
+        crate::outlook_page::sender(self.browser()?)
+    }
+    // fork: mail end
+
     fn carry_personal_session(&self) -> session::BoxFuture<'_, ()> {
         let host = self.clone();
         Box::pin(async move {
@@ -1713,7 +1719,14 @@ impl session::Transport for LinuxTransport {
                     app_tab_open: true,
                 });
             }
-            let diagnosis = self.inner.diagnose(apps).await?;
+            // fork: mail (over a debugging port the list also has the tab a mail is sent from)
+            let mut diagnosis = self.inner.diagnose(apps).await?;
+            if diagnosis.login_pending
+                && let Ok(tabs) = self.browser.tabs().await
+            {
+                diagnosis.login_pending = tabs.iter().any(|tab| tab.login);
+            }
+            // fork: mail end
             if diagnosis.login_pending || diagnosis.app_tab_open {
                 return Ok(diagnosis);
             }

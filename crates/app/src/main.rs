@@ -23,6 +23,8 @@ mod mac_terminate;
 mod mail_shell; // fork: mail
 #[cfg(test)]
 mod mail_wiring_tests; // fork: mail
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod outlook_page; // fork: mail
 mod quit;
 mod sign_out;
 mod views;

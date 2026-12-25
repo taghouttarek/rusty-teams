@@ -22,6 +22,8 @@ only small connection edits, each in a block marked `// fork: mail` (`# fork: ma
 | `crates/app-state/src/app_state.rs` | The `mail` slot of `AppState`, like `calendar`. |
 | `crates/app-state/src/lib.rs` | `pub mod mail_slot` and `pub mod mail_share`. |
 | `crates/app-state/Cargo.toml` | The `mail` crate, for `mail_share.rs`. |
+| `crates/app-state/src/browser_control.rs`, `crates/app/src/linux_browser.rs` | `BrowserControl::outlook_sender`. |
+| `crates/browser/src/{lib,browser,devtools}.rs` | The tab a mail is sent from: opened with its id, left out of `tabs()`, keeps the browser awake. |
 | `crates/app-state/src/agents/message_context.rs` | An agent action on a mail takes its context from `mail_share` (3 lines). |
 | `crates/app-state/src/agents/mcp_bridge.rs` | A mail needs no MCP chat permission: the user chose the action on it (2 lines). |
 | `crates/app-state/src/agent_api/source.rs` | The three mail methods of `TeamsSource`, each one call into `mail_share`. |
@@ -66,6 +68,9 @@ After the Done button, agents and MCP (`git diff --numstat --diff-filter=M origi
 | `crates/mail/src/compose.rs` | Who an answer goes to (never me, nobody twice), `RE:`/`FW:`, the HTML sent (text, signature, the quote unchanged), the questions before sending. |
 | `crates/mail/src/drafts.rs`, `migrations/0002_drafts.sql` | Drafts on this device: text, recipients, files, the Outlook draft id, the send state. Settings: signature, undo send. |
 | `crates/mail/src/outbox.rs` | Saves a draft to Outlook (create, then PATCH what changed, then files), sends it once, discards it to Deleted Items. |
+| `crates/mail/src/web_send.rs` | The `WebSender` trait for sending from Outlook's page, and the wait until Graph says the draft left. |
+| `crates/browser/src/outlook_send.rs` | The hidden tab: opens the draft, checks it, presses Send once, closes the tab. |
+| `crates/app/src/outlook_page.rs` | Connects the two. |
 | `crates/app-mail-state/src/compose.rs` | The open draft: autosave, the Outlook copy, undo send, people suggestions. |
 | `crates/app-mail/src/views/mail_compose.rs` | The editor: recipients, subject, formatting, spelling, files, the questions, Send where allowed. |
 | `crates/mail/src/files.rs`, `migrations/0003_files.sql` | The file list of each received message, kept so it shows offline; `cid:` lookup; file bytes (the demo makes its own, with an invented logo `demo_logo.png`). |
@@ -126,8 +131,9 @@ After the Done button, agents and MCP (`git diff --numstat --diff-filter=M origi
 - Formatting: bold, italic, underline, lists and links, typed as in chats or by Ctrl+B/I/U and
   the bar. Spelling uses the app's checker. Files by button, paste and drag, 35 MB each at most;
   over 3 MB they upload in a session.
-- Send shows only when the account has `Mail.Send` (or in `--demo`); otherwise the editor says
-  that the draft is in Outlook's Drafts and links there. Ctrl+Enter sends. Before sending: no
+- Send shows when the account has `Mail.Send`, when Outlook's own page can send for it (see
+  Sending without the right to send), or in `--demo`; otherwise the editor says that the draft
+  is in Outlook's Drafts and links there. Ctrl+Enter sends. Before sending: no
   recipient stops it; no subject, or text that mentions an attachment when there is none, asks
   first.
 - Undo send: 10 s by default (0, 5, 10, 20 or 30), with Undo above the list. Quitting inside
@@ -357,8 +363,29 @@ The owner asked for both on 22 Dec 2026, after Version 1 had left them out.
 ## Sending without the right to send
 
 The owner's work account grants `Mail.ReadWrite` but not `Mail.Send`, so the app cannot
-send there. The owner chose draft-only for this version (22 Dec 2026). The compose footer then
-shows **Done, send from Outlook** instead of Send:
+send there through Graph. Since 25 Dec 2026 Send works anyway where the sign-in browser is a
+Chromium the app manages (Linux and macOS):
+- The app saves the draft to Outlook as always, opens it by its id in a hidden tab
+  (`outlook.cloud.microsoft/mail/deeplink/compose/<id>`) and presses Send there, once
+  (`crates/browser/src/outlook_send.rs`). It presses only when the page shows that draft id, that
+  subject, the text just saved (and a quote, if there is one) and one enabled Send button, twice
+  in a row. Outlook's stored copies in that profile are cleared first, so the page loads the
+  version just saved. Recipients and files are not compared on the page. It goes by structure, not by
+  words: Outlook's page is in the user's language.
+- Graph is asked first whether it is still a draft: one sent before is not opened again. The
+  draft is marked "outcome unknown" right before the press, not while the page loads.
+- Sent means that Graph says the message is no draft any more (`mail_is_draft`), not that the
+  page looked done. The tab stays open until then, 45 s at most: Outlook may hold a mail for its
+  own undo send. No clear answer is an unknown outcome, never sent again.
+- When Outlook's page asks something (no subject, a forgotten file), wants a sign-in or looks
+  different, nothing was sent: the draft stays, here and in Outlook's Drafts.
+- `Browser::tabs` and the pipe transport leave the tab out, so its sign-in redirects are not taken for the app's, and
+  the browser does not go to sleep during a send.
+- This depends on Outlook's page: a change by Microsoft can stop it. It fails closed, as above.
+- Live test on a made-up page: `crates/browser/tests/live_outlook_page.rs` (`--ignored`).
+
+Elsewhere (Firefox, Windows, behind the MCAS proxy) the compose footer shows **Done, send from
+Outlook** instead of Send:
 - It saves the draft to Outlook with its files and gives it the Outlook category `Rusty Teams`
   (`PATCH categories`, which `Mail.ReadWrite` covers), then closes the editor. Nothing is sent.
 - The user sends it from Outlook, where the category makes it easy to find.

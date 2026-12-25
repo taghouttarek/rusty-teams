@@ -155,6 +155,10 @@ pub trait MailApi: Send + Sync + 'static {
     fn send_draft(&self, _draft_id: &str) -> impl Future<Output = ApiResult<()>> + Send {
         async { Err(ApiError::Unexpected) }
     }
+    /// Whether the message is still a draft; false once it was sent.
+    fn is_draft(&self, _message_id: &str) -> impl Future<Output = ApiResult<bool>> + Send {
+        async { Err(ApiError::Unexpected) }
+    }
     fn attachments(
         &self,
         _message_id: &str,
@@ -229,6 +233,10 @@ impl MailApi for Graph {
 
     async fn send_draft(&self, draft_id: &str) -> ApiResult<()> {
         mapped(self.send_mail_draft(draft_id).await)
+    }
+
+    async fn is_draft(&self, message_id: &str) -> ApiResult<bool> {
+        mapped(self.mail_is_draft(message_id).await)
     }
 
     async fn attachments(&self, message_id: &str) -> ApiResult<Vec<MailAttachment>> {
@@ -450,6 +458,11 @@ impl<A: MailApi> MailApi for Limited<A> {
 
     async fn send_draft(&self, draft_id: &str) -> ApiResult<()> {
         self.run(|api| async move { api.send_draft(draft_id).await })
+            .await
+    }
+
+    async fn is_draft(&self, message_id: &str) -> ApiResult<bool> {
+        self.run(|api| async move { api.is_draft(message_id).await })
             .await
     }
 

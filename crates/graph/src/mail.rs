@@ -365,6 +365,18 @@ impl Graph {
         parse_body(&body).ok_or_else(|| session::Error::api(200, &url, Value::Null).into())
     }
 
+    /// Whether the message is still a draft. False once it was sent.
+    pub async fn mail_is_draft(&self, message_id: &str) -> Result<bool> {
+        let url = format!("{}?$select=isDraft", urls::mail_message(message_id));
+        let body = self
+            .mail_send(mail_request(Method::Get, url.clone(), None, &[]))
+            .await?
+            .body;
+        body["isDraft"]
+            .as_bool()
+            .ok_or_else(|| session::Error::api(200, &url, Value::Null).into())
+    }
+
     /// The Outlook categories of one message.
     pub async fn mail_categories(&self, message_id: &str) -> Result<Vec<String>> {
         let url = format!("{}?$select=categories", urls::mail_message(message_id));

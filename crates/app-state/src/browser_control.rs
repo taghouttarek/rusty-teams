@@ -25,4 +25,12 @@ pub trait BrowserControl: Send + Sync {
     fn carry_personal_session(&self) -> session::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    // fork: mail
+    /// Sends a saved draft from Outlook's own page, for accounts without `Mail.Send`. `None`
+    /// where the session's browser cannot (Firefox, WebView2, behind the MCAS proxy).
+    fn outlook_sender(&self) -> Option<std::sync::Arc<dyn mail::WebSender>> {
+        None
+    }
+    // fork: mail end
 }
