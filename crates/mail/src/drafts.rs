@@ -174,7 +174,8 @@ impl MailStore {
                  quoted_html, created_at, updated_at, saved_version, state, send_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                  ?18, ?19)
-             ON CONFLICT(local_id) DO UPDATE SET source_id = ?3, conv_key = ?4,
+             ON CONFLICT(local_id) DO UPDATE SET source_id = ?3,
+                 conv_key = COALESCE(?4, conv_key),
                  server_id = COALESCE(?5, server_id), subject = ?6, to_list = ?7, cc_list = ?8,
                  bcc_list = ?9, recipients_edited = ?10, body_lines = ?11, body_html = ?12,
                  body_text = ?13, quoted_html = COALESCE(?14, quoted_html), updated_at = ?16,
@@ -324,18 +325,37 @@ impl MailStore {
         Ok(())
     }
 
-    /// Returns the file's attachment id on Outlook's draft, to take it off there too.
-    pub fn remove_draft_file(&self, file_id: &str) -> Result<Option<String>> {
-        let connection = self.lock();
-        let server: Option<Option<String>> = connection
-            .query_row(
-                "SELECT server_id FROM draft_files WHERE local_id = ?1",
-                [file_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        connection.execute("DELETE FROM draft_files WHERE local_id = ?1", [file_id])?;
-        Ok(server.flatten())
+    /// Takes a file off the draft. One Outlook already has waits in
+    /// [`MailStore::draft_file_removals`] until it is gone there too.
+    pub fn remove_draft_file(&self, file_id: &str) -> Result<()> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO draft_file_removals (draft_id, attachment_id)
+             SELECT draft_id, server_id FROM draft_files
+             WHERE local_id = ?1 AND server_id IS NOT NULL",
+            [file_id],
+        )?;
+        transaction.execute("DELETE FROM draft_files WHERE local_id = ?1", [file_id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Attachments of Outlook's copy that the user removed here.
+    pub fn draft_file_removals(&self, draft_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .lock()
+            .prepare_cached("SELECT attachment_id FROM draft_file_removals WHERE draft_id = ?1")?
+            .query_map([draft_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn draft_file_removed(&self, draft_id: &str, attachment_id: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM draft_file_removals WHERE draft_id = ?1 AND attachment_id = ?2",
+            params![draft_id, attachment_id],
+        )?;
+        Ok(())
     }
 
     pub fn draft_file_bytes(&self, file_id: &str) -> Result<Option<Vec<u8>>> {
@@ -349,12 +369,29 @@ impl MailStore {
             .optional()?)
     }
 
-    pub fn set_draft_file_server(&self, file_id: &str, server_id: &str) -> Result<()> {
-        self.lock().execute(
+    /// Outlook has the file now. One removed here while it uploaded is noted for removal
+    /// there instead. Returns whether the draft still has it.
+    pub fn set_draft_file_server(
+        &self,
+        draft_id: &str,
+        file_id: &str,
+        server_id: &str,
+    ) -> Result<bool> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let kept = transaction.execute(
             "UPDATE draft_files SET server_id = ?2 WHERE local_id = ?1",
             params![file_id, server_id],
-        )?;
-        Ok(())
+        )? > 0;
+        if !kept {
+            transaction.execute(
+                "INSERT OR IGNORE INTO draft_file_removals (draft_id, attachment_id)
+                 SELECT local_id, ?2 FROM drafts WHERE local_id = ?1",
+                params![draft_id, server_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(kept)
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {

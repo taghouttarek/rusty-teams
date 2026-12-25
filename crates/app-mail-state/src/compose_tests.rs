@@ -357,3 +357,62 @@ fn a_reply_closed_unwritten_leaves_no_draft(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Undo send gives the answer back to its conversation: Reply opens it, not a second draft.
+#[gpui_kit::test]
+fn a_reply_taken_back_from_undo_send_stays_the_conversations_draft(cx: &mut TestAppContext) {
+    let (_, mail) = opened(cx);
+    let source = newest(&mail, cx);
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source.clone()), cx)
+    });
+    write(&mail, "Not yet", cx);
+    let local_id = cx.update(|cx| mail.read(cx).compose().unwrap().draft.local_id.clone());
+    mail.update(cx, |mail, cx| mail.send_compose(false, cx));
+    mail.update(cx, |mail, cx| mail.undo_send(cx));
+    cx.run_until_parked();
+    mail.update(cx, |mail, cx| mail.close_compose(cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            mail.read(cx).draft_for("demo-conv-rollout"),
+            Some(local_id.as_str())
+        )
+    });
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let compose = mail.read(cx).compose().unwrap();
+        assert_eq!(compose.draft.local_id, local_id);
+        assert_eq!(compose.draft.body_text, "Not yet");
+    });
+}
+
+/// A draft that is gone does not keep Reply from starting a new one.
+#[gpui_kit::test]
+fn a_draft_that_is_gone_does_not_block_reply(cx: &mut TestAppContext) {
+    let (_, mail) = opened(cx);
+    let source = newest(&mail, cx);
+    mail.update(cx, |mail, cx| {
+        mail.start_compose(ComposeKind::Reply, Some(source.clone()), cx)
+    });
+    write(&mail, "Old", cx);
+    cx.run_until_parked();
+    let gone = cx.update(|cx| mail.read(cx).compose().unwrap().draft.local_id.clone());
+    mail.update(cx, |mail, cx| mail.close_compose(cx));
+    cx.run_until_parked();
+    let store = cx.update(|cx| mail.read(cx).store.clone().unwrap());
+    store.remove_local_draft(&gone).unwrap();
+    for _ in 0..2 {
+        mail.update(cx, |mail, cx| {
+            mail.start_compose(ComposeKind::Reply, Some(source.clone()), cx)
+        });
+        cx.run_until_parked();
+    }
+    cx.update(|cx| {
+        let compose = mail.read(cx).compose().expect("a new answer opens");
+        assert_ne!(compose.draft.local_id, gone);
+    });
+}

@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_drafts.sql"),
     include_str!("migrations/0003_files.sql"),
     include_str!("migrations/0004_reply_to.sql"),
+    include_str!("migrations/0005_draft_file_removals.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LISTED_SENDERS: usize = 3;
